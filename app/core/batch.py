@@ -7,7 +7,7 @@ import csv
 import os
 import time
 
-from core import inputs, outputs
+from core import documents, inputs, outputs
 from core.reading_modes import MODE_DIALOGUE, MODE_DOCUMENT
 from core.outputs import unique_path
 from core.logger_config import get_logger
@@ -81,9 +81,29 @@ def is_failed_translation(text):
     return text.startswith("[")
 
 
+def _page_units(engine, path, pages, pdf_dpi, use_layer, region, region_key, mode, render, writer):
+    """The pages of an image, comic archive or PDF read as pictures (or from the PDF text layer), one unit each."""
+    for page in inputs.iter_pages(path, pdf_dpi, pages, use_layer):
+        def run(page=page):
+            if page.text_blocks:  # real text of the PDF: no OCR
+                height, width = page.image.shape[:2]
+                blocks = text_blocks_in_region(page.text_blocks, region, width, height)
+                return engine.process_text_blocks(blocks, width, region_key=region_key), "pdf-text"
+            image, offset_x, offset_y = crop(page.image, region)
+            extra = {} if mode == MODE_DIALOGUE else {"mode": mode}
+            return engine.process_image(image, offset_x=offset_x, offset_y=offset_y,
+                                        region_key=region_key, scene_lock=False, **extra), "ocr"
+
+        def write(results, page=page):
+            writer.add(page, render(page.image, results or []))
+
+        yield documents.Unit(page.index, page.label, run, write if writer else None)
+
+
 def run_batch(engine, files, region=None, share_context=True, on_progress=None, on_page=None, on_file=None,
               is_cancelled=None, render=None, out_dir=None, target_lang="", pdf_dpi=inputs.DEFAULT_PDF_DPI,
-              pages=None, also_png=False, mode=MODE_DIALOGUE, always_ocr=False):
+              pages=None, also_png=False, mode=MODE_DIALOGUE, always_ocr=False, overlay_factory=None,
+              translate_pictures=False):
     """
     Translates every page of every file with `engine` (an OCRTranslator) and returns a summary:
     {'rows': [...], 'status': {path: DONE|PARTIAL|FAILED|CANCELLED}, 'errors': {path: message}, 'seconds': float,
@@ -94,6 +114,10 @@ def run_batch(engine, files, region=None, share_context=True, on_progress=None, 
     of each input (PNG, PDF, CBZ); `also_png` adds a PNG per page to a PDF or CBZ. `pdf_dpi` and `pages` ("1-5, 8")
     apply to PDFs. With `mode=MODE_DOCUMENT` every block of text of a page is translated (no speaker), and a PDF page that
     carries real text is read from its text layer instead of OCR, unless `always_ocr`. A file that stops halfway (cancel, error) still leaves what was done, named '….partial.*'.
+
+    Word, text and Markdown files, and PDFs when `overlay_factory` is given with `render` and `out_dir`, are translated
+    into new documents with real text (core/documents.py); `translate_pictures` also translates the text inside their
+    pictures.
 
     Callbacks: on_progress(file_n, file_count, page_n, page_count, label), on_page(path, page_index, rows),
     on_file(path, status, message). Cancelling is checked between pages.
@@ -124,63 +148,64 @@ def run_batch(engine, files, region=None, share_context=True, on_progress=None, 
         error = ""
         file_error = ""
         stopped = False
-        writer = None
+        writer = job = None
         try:
             page_pages = pages if inputs.is_pdf(path) else None  # the range is a PDF option
             page_count = inputs.count_pages(path, page_pages)
-            if render and out_dir:
-                writer = outputs.writer_for(path, out_dir, target_lang, also_png)
-            use_layer = mode == MODE_DOCUMENT and not always_ocr
-            for page_n, page in enumerate(inputs.iter_pages(path, pdf_dpi, page_pages, use_layer), start=1):
+            writing = bool(render and out_dir)
+            if documents.handles(path, writing and overlay_factory is not None):
+                job = documents.open_job(path, documents.Options(
+                    engine=engine, region_key=region_key, region=region, out_dir=out_dir if writing else None,
+                    target_lang=target_lang, overlay_factory=overlay_factory, picture_render=render,
+                    translate_pictures=translate_pictures, pdf_dpi=pdf_dpi, pages=page_pages, also_png=also_png,
+                    always_ocr=always_ocr))
+                page_count, units = job.count, job.units()
+            else:
+                if writing:
+                    writer = outputs.writer_for(path, out_dir, target_lang, also_png)
+                use_layer = mode == MODE_DOCUMENT and not always_ocr
+                units = _page_units(engine, path, page_pages, pdf_dpi, use_layer, region, region_key, mode, render, writer)
+            for page_n, unit in enumerate(units, start=1):
                 if cancelled():
                     summary["cancelled"] = stopped = True
                     break
-                notify_progress(file_n, len(files), page_n, page_count, page.label)
+                notify_progress(file_n, len(files), page_n, page_count, unit.label)
                 try:
-                    if page.text_blocks:  # real text of the PDF: no OCR
-                        height, width = page.image.shape[:2]
-                        blocks = text_blocks_in_region(page.text_blocks, region, width, height)
-                        results = engine.process_text_blocks(blocks, width, region_key=region_key)
-                        source = "pdf-text"
-                    else:
-                        image, offset_x, offset_y = crop(page.image, region)
-                        extra = {} if mode == MODE_DIALOGUE else {"mode": mode}
-                        results = engine.process_image(image, offset_x=offset_x, offset_y=offset_y,
-                                                       region_key=region_key, scene_lock=False, **extra)
-                        source = "ocr"
+                    results, source = unit.run()
                     info = getattr(engine, "last_translation_info", None) or {}
                     engine_name = info.get("engine", "cache")
                     engines_used.add(engine_name)
-                    rows = rows_from_results(path, page.index + 1, results, engine_name, source)
+                    rows = rows_from_results(path, unit.index + 1, results, engine_name, source)
                 except Exception as e:
-                    logger.error(f"{page.label} page {page.index + 1}: {e}", exc_info=True)
+                    logger.error(f"{unit.label} page {unit.index + 1}: {e}", exc_info=True)
                     pages_failed += 1
                     error = str(e)
                     continue
                 pages_done += 1
                 partial = partial or any(is_failed_translation(r["translation"]) for r in rows)
                 summary["rows"].extend(rows)
-                if writer:
+                if unit.write:
                     try:
-                        writer.add(page, render(page.image, results or []))
+                        unit.write(results)
                     except Exception as e:  # the text is kept in the report even if the image could not be drawn
-                        logger.error(f"{page.label}: could not write the page: {e}", exc_info=True)
+                        logger.error(f"{unit.label}: could not write the page: {e}", exc_info=True)
                         partial = True
                         error = str(e)
-                notify_page(path, page.index, rows)
+                notify_page(path, unit.index, rows)
         except Exception as e:  # the file could not be opened, or stopped being readable halfway
             logger.error(f"{os.path.basename(path)}: {e}", exc_info=True)
             file_error = str(e)
         finally:
-            if writer:
+            output = job or writer
+            if output:
                 try:
-                    writer.close(complete=not (stopped or file_error or pages_failed or error))
+                    output.close(complete=not (stopped or file_error or pages_failed or error))
                 except Exception as e:
                     logger.error(f"{os.path.basename(path)}: could not finish the output: {e}", exc_info=True)
                     partial = True
                     error = error or str(e)
-                summary["images"].extend(writer.written)
-                summary["outputs"][path] = list(writer.written)
+                summary["images"].extend(output.written)
+                summary["outputs"][path] = list(output.written)
 
         if file_error and pages_done == 0:
             finish_file(path, FAILED, file_error)

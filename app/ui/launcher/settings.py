@@ -117,7 +117,7 @@ class SettingsMixin:
         self.update_overlay_options_visibility()
 
         # Processing
-        idx = self.combo_device.findData(self.config.get("compute_device", "auto"))
+        idx = self.combo_device.findData(self.config.get("compute_device", "cpu"))
         self.combo_device.setCurrentIndex(idx if idx >= 0 else 0)
         self.setup_device_options()
 

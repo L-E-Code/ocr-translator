@@ -36,6 +36,27 @@ def _rapidocr(lang):
     return f"read {text!r}"
 
 
+def _japanese():
+    """The default Japanese reader; also downloads its model if it is missing."""
+    from core.ocr import RapidJapaneseEngine
+    engine = RapidJapaneseEngine()
+    engine.warm_up()
+    text = " ".join(item[1] for item in engine.extract_text_boxes(_japanese_image()))
+    assert "テスト" in text, f"unexpected reading: {text!r}"
+    return f"read {text!r}"
+
+
+def _japanese_image():
+    """ "テストです" drawn with a Japanese font of Windows."""
+    import os
+    from PIL import Image, ImageDraw, ImageFont
+    fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    name = next(n for n in ("YuGothB.ttc", "meiryo.ttc", "msgothic.ttc") if os.path.exists(os.path.join(fonts, n)))
+    canvas = Image.new("RGB", (560, 120), "white")
+    ImageDraw.Draw(canvas).text((30, 28), "テストです", font=ImageFont.truetype(os.path.join(fonts, name), 56), fill="black")
+    return np.array(canvas)
+
+
 def _easyocr():
     from core.ocr import EasyOCREngine
     engine = EasyOCREngine(lang="en", device="cpu")
@@ -48,13 +69,14 @@ def _easyocr():
 def _pdf():
     """Writes a one-page PDF made in memory and reads it back, which loads the PDFium library of the build."""
     import tempfile
-    from core import inputs, outputs
+    from core import inputs, outputs, pdf_rewrite
     with tempfile.TemporaryDirectory() as folder:
         page = inputs.Page("selftest.pdf", 0, 1, "selftest", _test_image("PDF 2024"), None, (420.0, 90.0))
         writer = outputs.writer_for("selftest.pdf", folder, "xx")
         writer.add(page, page.image)
         writer.close(True)
         path = writer.written[0]
+        pdf_rewrite.new_writer(pdf_rewrite.prepare(path), [0])  # pypdf, which writes the translated documents
         pages = list(inputs.iter_pages(path, pdf_dpi=72))
         assert len(pages) == 1 and pages[0].image.shape[1] >= 400, "the PDF did not come back as one page"
         return f"wrote and read a {pages[0].image.shape[1]}x{pages[0].image.shape[0]} px page"
@@ -68,7 +90,8 @@ def run():
         ("RapidOCR (Chinese, zh-cn and zh-tw)", lambda: _rapidocr("zh-cn")),
         ("RapidOCR (Korean)", lambda: _rapidocr("ko")),
         ("RapidOCR (Latin: en, pt and es)", lambda: _rapidocr("en")),
-        ("EasyOCR (detector of the Japanese reader)", _easyocr),
+        ("RapidOCR (Japanese)", _japanese),
+        ("EasyOCR (detector of the MangaOCR reader)", _easyocr),
         ("PDF (pypdfium2)", _pdf),
     )
     for name, check in checks:

@@ -85,6 +85,12 @@ class PreviewDialog(QDialog):
         else:
             self.original.setText(tr("The file could not be read."))
         left.addWidget(self.original, 1)
+        if inputs.is_text_document(source):  # no page to show: the original paragraphs instead
+            self.original.setParent(None)
+            originals = QTextEdit()
+            originals.setReadOnly(True)
+            originals.setPlainText(self._rows_text(rows, "original"))
+            left.addWidget(originals, 1)
         panes.addLayout(left, 1)
 
         right = QVBoxLayout()
@@ -117,12 +123,12 @@ class PreviewDialog(QDialog):
         return label
 
     @staticmethod
-    def _rows_text(rows):
+    def _rows_text(rows, column="translation"):
         first_page_number = min((r["page"] for r in rows), default=None)
         lines = []
         for r in rows:
             if r["page"] != first_page_number:
                 continue
             head = f"{r['speaker']}: " if r.get("speaker") else ""
-            lines.append(f"{head}{r['translation']}")
+            lines.append(f"{head}{r[column]}")
         return "\n\n".join(lines)

@@ -17,7 +17,7 @@ LANGUAGES = {
     "ko": Language("Korean", "Korean", None, "ko-KR", "ko", r"[가-힯ᄀ-ᇿ㄰-㆏]"),
 }
 
-_RAPIDOCR = {"zh-cn": "CH", "zh-tw": "CH", "ko": "KOREAN", "en": "LATIN", "pt": "LATIN", "es": "LATIN"}
+_RAPIDOCR = {"ja": "JAPAN", "zh-cn": "CH", "zh-tw": "CH", "ko": "KOREAN", "en": "LATIN", "pt": "LATIN", "es": "LATIN"}
 
 # Languages that put spaces between words: pieces of one line are joined with a space
 _SPACED = {"ko", "en", "pt", "es"}

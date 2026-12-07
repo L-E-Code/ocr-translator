@@ -21,10 +21,11 @@ DEFAULT_CONFIG = {
     "last_custom_roi": None,
     "display_mode": "sidebar",  # 'sidebar' or 'overlay'
     "source_lang": "ja",
+    "japanese_reader": "rapidocr",  # or "mangaocr" (needs PyTorch)
     "target_lang": "en",
     "minimize_on_start": True,
     "debounce_ms": 200,  # wait for the text to settle (50 = ultra fast, 400 = conservative)
-    "compute_device": "auto",  # 'auto' (GPU if available), 'gpu' or 'cpu'
+    "compute_device": "cpu",  # 'cpu', 'gpu' or 'auto' (GPU if available); only the MangaOCR reader uses it
     "overlay_opacity": 1.0,  # 0.3 a 1.0
     "overlay_text_color": "#f4f7fc",  # color of the translated text on the overlay
     "overlay_padding": 20,  # px between the text and the left/right edge of the card (top/bottom is proportional)
@@ -47,6 +48,7 @@ DEFAULT_CONFIG = {
     "batch_always_ocr": False,  # "Translate files": reads PDFs with OCR even when they have a text layer
     "batch_pdf_dpi": 150,  # "Translate files": rendering quality of PDF pages (100, 150 or 300 dpi)
     "batch_also_png": False,  # "Translate files": also a PNG per page next to a translated PDF or CBZ
+    "batch_translate_pictures": False,  # "Translate files": also the text inside the pictures of PDF and Word files
     "batch_use_region": False,  # "Translate files": reads only the dialogue area chosen below
     "batch_region": None,  # [x, y, width, height] as fractions of the page, or None
     "batch_image_style": "card",  # 'card' (the overlay look over the text) or 'strip' (the page untouched, band below)
@@ -224,6 +226,7 @@ _VALIDATORS = {
     "last_custom_roi": _roi,
     "display_mode": _choice({"sidebar", "overlay"}),
     "source_lang": _choice(LANGUAGES),
+    "japanese_reader": _choice(("rapidocr", "mangaocr")),
     "target_lang": _choice(LANGUAGES),
     "minimize_on_start": _boolean,
     "debounce_ms": _int_range(50, 400),
@@ -254,6 +257,7 @@ _VALIDATORS = {
     "batch_always_ocr": _boolean,
     "batch_pdf_dpi": _choice({100, 150, 300}),
     "batch_also_png": _boolean,
+    "batch_translate_pictures": _boolean,
     "batch_use_region": _boolean,
     "batch_region": _fraction_region,
 }

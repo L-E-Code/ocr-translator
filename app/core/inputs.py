@@ -1,7 +1,7 @@
 """
 Input files of a batch translation. Every file becomes a sequence of `Page` objects, so the rest of the pipeline only
 knows about pages: still images (one page), TIFF (one page per frame), GIF (first frame), PDF (rendered page by page)
-and CBZ (the images of a comic archive).
+and CBZ (the images of a comic archive). Word, text and Markdown files have no pages: core/documents.py reads them.
 """
 import os
 import re
@@ -20,7 +20,8 @@ IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
 FRAME_EXTENSIONS = (".tif", ".tiff", ".gif")
 PDF_EXTENSIONS = (".pdf",)
 CBZ_EXTENSIONS = (".cbz",)
-SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS + FRAME_EXTENSIONS + PDF_EXTENSIONS + CBZ_EXTENSIONS
+TEXT_DOCUMENT_EXTENSIONS = (".docx", ".txt", ".md")
+SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS + FRAME_EXTENSIONS + PDF_EXTENSIONS + CBZ_EXTENSIONS + TEXT_DOCUMENT_EXTENSIONS
 
 PDF_DPIS = (100, 150, 300)
 DEFAULT_PDF_DPI = 150
@@ -45,6 +46,10 @@ def is_archive(path):
     return _ext(path) in CBZ_EXTENSIONS
 
 
+def is_text_document(path):
+    return _ext(path) in TEXT_DOCUMENT_EXTENSIONS
+
+
 def natural_key(path):
     """Sort key that orders 'shot2.png' before 'shot10.png' (story order for numbered screenshots)."""
     name = os.path.basename(path).lower()
@@ -53,7 +58,8 @@ def natural_key(path):
 
 def list_folder(folder):
     """Supported files directly inside a folder (not recursive), in natural name order."""
-    names = [os.path.join(folder, n) for n in os.listdir(folder)]
+    names = [os.path.join(folder, n) for n in os.listdir(folder)
+             if not re.fullmatch(r"translations( \(\d+\))?\.txt", n.lower())]  # this program's own report
     return sorted((p for p in names if os.path.isfile(p) and is_supported(p)), key=natural_key)
 
 
@@ -140,6 +146,9 @@ def _archive_images(zf):
 
 def count_pages(path, pages=None):
     """Number of pages that `iter_pages` will give (for the progress bar and the warnings)."""
+    if is_text_document(path):
+        from core import documents
+        return documents.unit_count(path)
     if is_pdf(path):
         pdf = _open_pdf(path)
         try:

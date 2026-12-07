@@ -1,4 +1,6 @@
 """Background threads of the launcher (model loading, runtime probe, update check, GPU probe)."""
+import sys
+
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from core import config_manager, updater
@@ -32,6 +34,7 @@ class ModelInitWorker(QThread):
                 source_lang=self.source_lang,
                 target_lang=self.target_lang,
                 device_preference=self.device_preference,
+                japanese_reader=config.get("japanese_reader", "rapidocr"),
                 groq_models=config.get("groq_models"),
                 context_lines=config.get("translation_context", 3),
                 warm_shapes=[(r["width"], r["height"]) for r in regions if r and r.get("width") and r.get("height")],
@@ -45,19 +48,27 @@ class ModelInitWorker(QThread):
 
 class RuntimeProbe(QThread):
     """
-    Imports PyTorch and the OCR engine in the background right after the window opens, and reports the usable
-    GPUs. By the time the user clicks start, the heavy libraries are usually already loaded.
+    Imports the OCR engine in the background right after the window opens, so it is usually loaded by the time the user
+    clicks start. With `gpu_reader` (the MangaOCR reader, which runs on PyTorch) it also imports PyTorch and reports
+    the usable GPUs.
     """
     gpus_ready = pyqtSignal(list)
 
+    def __init__(self, gpu_reader=False):
+        super().__init__()
+        self.gpu_reader = gpu_reader
+
     def run(self):
-        try:
-            self.gpus_ready.emit(available_gpus())
-        except Exception as e:
-            logger.warning(f"Failed to query the GPUs: {e}")
-            self.gpus_ready.emit([])
+        if self.gpu_reader:
+            try:
+                self.gpus_ready.emit(available_gpus())
+            except Exception as e:
+                logger.warning(f"Failed to query the GPUs: {e}")
+                self.gpus_ready.emit([])
         try:
             from core import ocr  # noqa: F401  (warms up the OCR imports for the start of the translation)
+            if self.gpu_reader and "torch" in sys.modules:  # it loaded: also warm up MangaOCR, imported only when used
+                import manga_ocr  # noqa: F401
         except Exception as e:
             logger.warning(f"OCR preload failed: {e}")
 

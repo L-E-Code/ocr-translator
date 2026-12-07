@@ -93,8 +93,12 @@ def union_box(items):
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def build_scene(items, width, height, pad_x, compact=False, pixels=False):
-    """Card for one block of dialogue (plus its speaker tab) over an area of width x height. None if nothing to show."""
+def build_scene(items, width, height, pad_x, compact=False, pixels=False, max_card_w=None, centered=False):
+    """
+    Card for one block of dialogue (plus its speaker tab) over an area of width x height. None if nothing to show.
+    `max_card_w` (menus: several blocks) is the room the card has before it would hit a neighbour: the card is widened,
+    up to that, so the translation stays on one line; `centered` widens it on both sides (a centered button label).
+    """
     speakers = [it for it in items if it.get('is_name')]
     dialogue = [it for it in items if not it.get('is_name')]
     # Speaker only, no dialogue: treats the item as dialogue
@@ -114,7 +118,7 @@ def build_scene(items, width, height, pad_x, compact=False, pixels=False):
     orig_w = max(20.0, ox2 - ox1)
     orig_h = max(20.0, oy2 - oy1)
 
-    pad_y = pad_x * 0.6  # 20 -> 12, the original proportion
+    pad_y = pad_x * (0.4 if compact else 0.6)  # 20 -> 12, the original proportion (tighter between menu options)
     inset_left = 8.0  # space for the accent bar
 
     flags = int(Qt.AlignmentFlag.AlignLeft) | int(Qt.AlignmentFlag.AlignVCenter) | int(Qt.TextFlag.TextWordWrap)
@@ -123,10 +127,36 @@ def build_scene(items, width, height, pad_x, compact=False, pixels=False):
     text_w = card_w - 2 * pad_x - inset_left
     budget = max(orig_h * 1.35, 56.0)
     font, text_h = fit_text(text, text_w, budget, 20, 12, flags, pixels)
+    if compact and max_card_w and max_card_w >= 150.0:
+        card_w = min(card_w, max_card_w)  # never over the block next to it
+        text_w = card_w - 2 * pad_x - inset_left
+    if compact and max_card_w and not loading:
+        # The translation is usually longer than the original: widen the card (within the room there is) so it stays
+        # on one line instead of growing taller and covering the blocks above and below
+        room = max(card_w, min(max_card_w, width - 48))
+        for pt in range(20, 11, -1):
+            candidate = make_font(pt, pixels=pixels)
+            if pt > 12 and QFontMetricsF(candidate).lineSpacing() > orig_h * 0.95:
+                continue
+            advance = QFontMetricsF(candidate).horizontalAdvance(text) + 4
+            if advance + 2 * pad_x + inset_left <= room:
+                card_w = max(card_w, advance + 2 * pad_x + inset_left)
+                font, text_h = candidate, QFontMetricsF(candidate).lineSpacing()
+                break
+        else:
+            card_w = room
+        text_w = card_w - 2 * pad_x - inset_left
+        if text_h > QFontMetricsF(font).lineSpacing() * 1.5:  # did not fit on a line: wrap it in the room there is
+            font, text_h = fit_text(text, text_w, budget, 20, 12, flags, pixels)
     # Covers the original box and centers the card on it
     # Menu options: the detected boxes are taller than the glyphs, so the card follows the text instead
-    card_h = text_h + 2 * pad_y if compact else max(text_h + 2 * pad_y, orig_h + 10)
-    card_x = ox1 - pad_x
+    if compact:
+        # Menu options sit a row apart: the card is no taller than the box it covers (the text needs only its own height)
+        card_h = max(text_h + 6.0, min(text_h + 2 * pad_y, orig_h + 4.0))
+        pad_y = (card_h - text_h) / 2
+    else:
+        card_h = max(text_h + 2 * pad_y, orig_h + 10)
+    card_x = (ox1 + ox2) / 2 - card_w / 2 if centered else ox1 - pad_x
     card_y = (oy1 + oy2) / 2 - card_h / 2
     line_h = QFontMetricsF(font).lineSpacing()
     lines = max(1, min(3, round(orig_h / max(line_h, 1.0))))
@@ -179,22 +209,56 @@ def build_chip(speakers, card, width, height, pixels=False):
     return Chip(QRectF(x, y, chip_w, chip_h), label, loading, font)
 
 
-def separate_cards(scenes, gap=4.0):
-    """Trims the cards that would overlap vertically (tightly stacked options), splitting the overlap between them."""
+def _shift(scene, dy):
+    scene.card = scene.card.translated(0, dy)
+    scene.text_rect = scene.text_rect.translated(0, dy)
+    if scene.chip is not None:
+        scene.chip.rect = scene.chip.rect.translated(0, dy)
+
+
+def separate_cards(scenes, gap=4.0, height=None, margin=16.0):
+    """
+    Keeps the cards from covering each other. A card that overlaps the one above it moves down to just below it (a
+    translation that needs more lines than the original had is the usual cause); when there is no room left on the
+    screen, the overlap is split between the two instead (the cards get thinner).
+    """
     scenes.sort(key=lambda s: s.card.top())
-    for upper, lower in zip(scenes, scenes[1:]):
-        a, b = upper.card, lower.card
-        if a.right() <= b.left() or b.right() <= a.left():
+    for i, lower in enumerate(scenes):
+        for upper in scenes[:i]:
+            a, b = upper.card, lower.card
+            if a.right() <= b.left() or b.right() <= a.left():
+                continue
+            overlap = a.bottom() + gap - b.top()
+            if overlap <= 0:
+                continue
+            if height is None or b.bottom() + overlap <= height - margin:
+                _shift(lower, overlap)
+                continue
+            cut = overlap / 2
+            for scene, top_cut, bottom_cut in ((upper, 0.0, cut), (lower, cut, 0.0)):
+                c = scene.card
+                scene.card = QRectF(c.left(), c.top() + top_cut, c.width(), max(24.0, c.height() - top_cut - bottom_cut))
+                t = scene.text_rect
+                scene.text_rect = QRectF(t.left(), t.top() + top_cut, t.width(), max(12.0, t.height() - top_cut - bottom_cut))
+        scenes.sort(key=lambda s: s.card.top())
+
+
+def _room(boxes, i, width, pad_x):
+    """(room, centered) of block i: the width its card may take before touching a block that shares its rows."""
+    x1, y1, x2, y2 = boxes[i]
+    right, left = width - 24.0, 24.0
+    for j, (a1, b1, a2, b2) in enumerate(boxes):
+        if j == i or min(y2, b2) - max(y1, b1) <= 0.3 * min(y2 - y1, b2 - b1):
             continue
-        overlap = a.bottom() - b.top() + gap
-        if overlap <= 0:
-            continue
-        cut = overlap / 2
-        for scene, top_cut, bottom_cut in ((upper, 0.0, cut), (lower, cut, 0.0)):
-            c = scene.card
-            scene.card = QRectF(c.left(), c.top() + top_cut, c.width(), max(24.0, c.height() - top_cut - bottom_cut))
-            t = scene.text_rect
-            scene.text_rect = QRectF(t.left(), t.top() + top_cut, t.width(), max(12.0, t.height() - top_cut - bottom_cut))
+        if a1 >= x2 - 4:
+            right = min(right, a1 - pad_x - 8.0)  # the neighbour's card starts pad_x before its text
+        elif a2 <= x1 + 4:
+            left = max(left, a2 + 8.0)
+    centered = abs((x1 + x2) / 2 - width / 2) <= 0.03 * width
+    if centered:
+        half = min((x1 + x2) / 2 - left, right - (x1 + x2) / 2)
+        return max(0.0, 2 * half), True
+    return max(0.0, right - (x1 - pad_x)), False
 
 
 def build_scenes(items, width, height, pad_x, pixels=False):
@@ -205,11 +269,14 @@ def build_scenes(items, width, height, pad_x, pixels=False):
         scene = build_scene(items, width, height, pad_x, pixels=pixels)
         return [scene] if scene is not None else []
     scenes = []
+    boxes = [union_box([it]) for it in dialogue]
     for i, item in enumerate(dialogue):
-        scene = build_scene([item] + (speakers if i == 0 else []), width, height, pad_x, compact=True, pixels=pixels)
+        room, centered = (_room(boxes, i, width, pad_x) if boxes[i] is not None else (None, False))
+        scene = build_scene([item] + (speakers if i == 0 else []), width, height, pad_x, compact=True, pixels=pixels,
+                            max_card_w=room, centered=centered)
         if scene is not None:
             scenes.append(scene)
-    separate_cards(scenes)
+    separate_cards(scenes, height=height)
     return scenes
 
 

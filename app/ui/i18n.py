@@ -208,8 +208,8 @@ _PT = {
     "English": "Inglês",
     "Portuguese (BR)": "Português (BR)",
     "Spanish": "Espanhol",
-    "{language} is read on the CPU (RapidOCR). The GPU is only used for Japanese.":
-        "{language} é lido na CPU (RapidOCR). A GPU só é usada para o japonês.",
+    "Reading uses the CPU, the best option.": "A leitura usa a CPU, a melhor opção.",
+    "CPU (recommended)": "CPU (recomendado)",
     "Chinese (Traditional)": "Chinês (Tradicional)",
     "Chinese (Simplified)": "Chinês (Simplificado)",
     "Korean": "Coreano",
@@ -359,6 +359,11 @@ _PT = {
     "Use this area": "Usar esta área",
     "Documents": "Documentos",
     "PDF pages": "Páginas do PDF",
+    "PDF, Word and text files become new documents with the translation as real text, which you can select and copy.": "PDF, Word e arquivos de texto viram documentos novos com a tradução em texto de verdade, que dá para selecionar e copiar.",
+    "Also translate the text inside images": "Traduzir também o texto das imagens",
+    "Reads the pictures of PDF and Word files and draws the translation over them. Without it they are copied as they are.": "Lê as imagens de PDF e Word e desenha a tradução por cima delas. Desmarcado, elas são copiadas como estão.",
+    "Supported files": "Arquivos suportados",
+    "Add at least one image or PDF.": "Adicione pelo menos uma imagem ou PDF.",
     "All, or for example 1-5, 8, 12-": "Todas, ou por exemplo 1-5, 8, 12-",
     "Applies to every PDF in the list": "Vale para todos os PDFs da lista",
     "PDF quality": "Qualidade do PDF",
@@ -376,7 +381,7 @@ _PT = {
         "Ignora o texto que está dentro do PDF. Use quando esse texto sair embaralhado.",
     "About {pages} pages will be read in document mode. Every block of text is one translation request, so a long document can reach the limit of the AI service and finish with the backup translators, which are less accurate. Continue?":
         "Cerca de {pages} páginas serão lidas no modo documento. Cada bloco de texto é um pedido de tradução, então um documento longo pode atingir o limite do serviço de IA e terminar com os tradutores reserva, que são menos precisos. Continuar?",
-    "Images (PNG, JPG, WebP, BMP, TIFF, GIF), PDF and CBZ. Drag files here or press Ctrl+V to paste an image. Double-click a finished file to compare.": "Imagens (PNG, JPG, WebP, BMP, TIFF, GIF), PDF e CBZ. Arraste arquivos para cá ou use Ctrl+V para colar uma imagem. Clique duas vezes num arquivo concluído para comparar.",
+    "Images (PNG, JPG, WebP, BMP, TIFF, GIF), PDF, Word (DOCX), text (TXT, MD) and CBZ. Drag files here or press Ctrl+V to paste an image. Double-click a finished file to compare.": "Imagens (PNG, JPG, WebP, BMP, TIFF, GIF), PDF, Word (DOCX), texto (TXT, MD) e CBZ. Arraste arquivos para cá ou use Ctrl+V para colar uma imagem. Clique duas vezes num arquivo concluído para comparar.",
     "Retry failed": "Tentar de novo os que falharam",
     "Translates again the files that failed, finished partly or were cancelled. What was already translated comes from the cache.": "Traduz de novo os arquivos que falharam, terminaram só em parte ou foram cancelados. O que já foi traduzido vem do cache.",
     "Compare…": "Comparar…",
@@ -408,5 +413,5 @@ _PT = {
     "Remove {key} from the Windows Credential Manager?": "Remover {key} do Gerenciador de Credenciais do Windows?",
     "this key is already saved": "esta chave já está salva",
     "Groq key {key} of {keys} · {ms} ms": "Groq, chave {key} de {keys} · {ms} ms",
-    "Over the original (cards on images, rewritten text on documents)": "Sobre o original (cartões nas imagens, texto reescrito nos documentos)",
+    "In place (real text in documents, drawn over images)": "No lugar (texto real nos documentos, desenhado sobre as imagens)",
 }

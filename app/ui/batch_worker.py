@@ -17,7 +17,7 @@ class BatchWorker(QThread):
 
     def __init__(self, engine, files, region=None, share_context=True, render=None, out_dir=None, target_lang="",
                  pdf_dpi=inputs.DEFAULT_PDF_DPI, pages=None, also_png=False,
-                 mode=MODE_DIALOGUE, always_ocr=False):
+                 mode=MODE_DIALOGUE, always_ocr=False, overlay_factory=None, translate_pictures=False):
         super().__init__()
         self.engine = engine
         self.files = list(files)
@@ -31,6 +31,8 @@ class BatchWorker(QThread):
         self.also_png = also_png
         self.mode = mode
         self.always_ocr = always_ocr
+        self.overlay_factory = overlay_factory
+        self.translate_pictures = translate_pictures
         self._cancel = False
 
     def cancel(self):
@@ -48,6 +50,7 @@ class BatchWorker(QThread):
                 render=self.render, out_dir=self.out_dir, target_lang=self.target_lang,
                 pdf_dpi=self.pdf_dpi, pages=self.pages, also_png=self.also_png,
                 mode=self.mode, always_ocr=self.always_ocr,
+                overlay_factory=self.overlay_factory, translate_pictures=self.translate_pictures,
             )
         except Exception as e:  # run_batch handles each file; this is a bug, but the dialog must not hang
             logger.error(f"BatchWorker failed: {e}", exc_info=True)

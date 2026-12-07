@@ -14,3 +14,4 @@ rapidocr
 onnxruntime
 truststore
 pypdfium2
+pypdf>=6.0

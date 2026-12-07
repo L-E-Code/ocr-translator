@@ -239,9 +239,9 @@ class PanelsMixin:
         lbl_dev.setFixedWidth(130)
         dev_row.addWidget(lbl_dev)
         self.combo_device = QComboBox()
-        self.combo_device.addItem(tr("Automatic (uses the GPU if there is one)"), "auto")
+        self.combo_device.addItem(tr("CPU (recommended)"), "cpu")
         self.combo_device.addItem("GPU", "gpu")
-        self.combo_device.addItem("CPU", "cpu")
+        self.combo_device.addItem(tr("Automatic (uses the GPU if there is one)"), "auto")
         self.combo_device.currentIndexChanged.connect(self.update_device_hint)
         self.combo_device.activated.connect(self.on_device_chosen)  # user choices only
         self._last_device_index = 0

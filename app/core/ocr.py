@@ -12,12 +12,10 @@ from difflib import SequenceMatcher
 from PIL import Image
 import cv2
 import numpy as np
-import torch
 from dotenv import load_dotenv
 from deep_translator import MyMemoryTranslator, GoogleTranslator
-from manga_ocr.ocr import post_process as manga_ocr_post_process
 from core.translation_cache import PersistentTranslationCache
-from core.device import resolve_device
+from core.device import load_torch, resolve_device
 from core.glossary import Glossary
 from core.circuit_breaker import CircuitBreaker
 from core import secrets_store
@@ -58,12 +56,16 @@ def contains_japanese(text):
     """
     return bool(re.search(r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]', text))
 
-# A single Han or Hangul character can be a whole word or name (楓, 嗯, 네); Japanese keeps the 2-character minimum
+# A single Han or Hangul character can be a whole word or name (楓, 嗯, 네, or a Japanese menu label such as 炎); a lone
+# kana is never one
 _WORD_CHAR = r'[㐀-鿿가-힯]'
+
+# Characters that a game draws as a line or an icon (一 is also the long-vowel mark): never a word on their own
+_NOT_A_WORD = '一丨ー'
 
 def is_single_word_char(text, source_lang):
     """True if the text is one character that is a word on its own in the source language (Chinese, Korean)."""
-    return (len(text) == 1 and language_code(source_lang) != 'ja' and bool(re.fullmatch(_WORD_CHAR, text))
+    return (len(text) == 1 and bool(re.fullmatch(_WORD_CHAR, text)) and text not in _NOT_A_WORD
             and has_script(text, source_lang))
 
 def is_meaningful_text(text, source_lang='ja'):
@@ -390,15 +392,34 @@ def document_blocks(items, h_ref, page_w, scale, offset_x, offset_y, sep=" "):
         results.append((box, sep.join(d['txt'] for d in lines), score, False))
     return results
 
-class _CPUSequenceModel(torch.nn.Module):
-    """Runs the recognizer's BiLSTM on the CPU and hands the result back to the GPU."""
-    def __init__(self, inner, device):
-        super().__init__()
-        self.inner = inner.to('cpu')
-        self.device = device
+def require_torch():
+    """
+    PyTorch, imported on first use: only the MangaOCR reader (and EasyOCR) needs it, and everything else has to work
+    even on a computer where it cannot be loaded.
+    """
+    try:
+        return load_torch()
+    except (ImportError, OSError) as error:
+        raise RuntimeError(
+            "Could not load PyTorch, which the MangaOCR reader needs. Windows may be blocking one of its files (Smart "
+            'App Control or another application control policy). The default Japanese reader does not use it: set '
+            f'"japanese_reader" to "rapidocr" in config.json. ({error})'
+        ) from error
 
-    def forward(self, x):
-        return self.inner(x.float().cpu()).to(self.device, x.dtype)
+def _cpu_sequence_model(inner, device):
+    """Wraps the recognizer's BiLSTM so it runs on the CPU and hands the result back to the GPU."""
+    torch = require_torch()
+
+    class _CPUSequenceModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inner = inner.to('cpu')
+            self.device = device
+
+        def forward(self, x):
+            return self.inner(x.float().cpu()).to(self.device, x.dtype)
+
+    return _CPUSequenceModel()
 
 def try_cpu_lstm(reader):
     """
@@ -423,7 +444,7 @@ def try_cpu_lstm(reader):
 
     try:
         gpu_time, expected = timed()
-        model.SequenceModeling = _CPUSequenceModel(seq, reader.device)
+        model.SequenceModeling = _cpu_sequence_model(seq, reader.device)
         cpu_time, got = timed()
         if got != expected:
             raise RuntimeError("CPU LSTM reads differently")
@@ -440,6 +461,7 @@ def create_easyocr_reader(langs, device):
     Runs a warm-up read to validate the GPU; if it fails, falls back to the CPU.
     Returns (reader, effective_device).
     """
+    torch = require_torch()
     import easyocr
     if device != 'cpu':
         try:
@@ -688,14 +710,21 @@ class RapidOCREngine(EasyOCREngine):
     # The PaddleOCR models are trained on colour images and read text that grayscale would erase
     KEEP_COLOUR = True
 
-    def __init__(self, lang='zh-cn', device='cpu'):
+    def __init__(self, lang='zh-cn', device='cpu', latest=False):
+        """`latest` reads with the multilingual PP-OCRv6 model instead of the model of the language."""
         logger.info("Loading RapidOCR...")
         from rapidocr import RapidOCR, LangRec, OCRVersion, ModelType
+        # PP-OCRv5 has no Japanese mobile model
+        version = OCRVersion.PPOCRV4 if rapidocr_language(lang) == "JAPAN" else OCRVersion.PPOCRV5
         try:
             self.reader = rapidocr_certificate_fallback(RapidOCR, params={
                 "Rec.lang_type": getattr(LangRec, rapidocr_language(lang)),
-                "Rec.ocr_version": OCRVersion.PPOCRV5,
-                "Rec.model_type": ModelType.MOBILE,
+                "Rec.ocr_version": OCRVersion.PPOCRV6 if latest else version,
+                "Rec.model_type": ModelType.SMALL if latest else ModelType.MOBILE,
+                # The default (enlarge until the short side has 736 px) blew small captures up several times: faint text
+                # was missed and long lines came out in overlapping pieces. Now images are only shrunk, if huge
+                "Det.limit_type": "max",
+                "Det.limit_side_len": 1920,
                 "Global.use_cls": False,  # text is never upside down on a game screen
                 "Global.model_root_dir": root_path("models", "rapidocr"),
                 "Global.log_level": "warning",
@@ -787,14 +816,17 @@ SENTENCE_END = '。！？!?」』'
 TRAILING_NOISE = '．.・…、，, 　'
 # A group of short lines without sentence punctuation is a menu, not a dialogue
 MENU_MAX_CHARS = 12
+# A dialogue box holds a few lines at most: this many lines close together without sentence punctuation are a menu
+MENU_MIN_LINES = 4
 # Regions at least this large (px) are a whole screen: speaker names only exist in dialogue boxes
 FULL_SCREEN_MIN_SIZE = (900, 600)
 
-def group_dialogue_blocks(items):
+def group_dialogue_blocks(items, full_screen=False):
     """
     Splits the text boxes into separate blocks of text: lines close to each other (same dialogue box, same
     paragraph) stay together; distant ones (buttons, labels, other boxes) become their own block.
-    A cluster of short lines with no sentence punctuation (menu options) is split into one block per line.
+    A cluster of short lines with no sentence punctuation (menu options) is split into one block per line; on a whole
+    screen (`full_screen`) the length does not matter, since a menu there has long entries and a dialogue ends in punctuation.
     Returns a list of (items, is_menu_line).
     """
     if not items:
@@ -823,9 +855,12 @@ def group_dialogue_blocks(items):
 
     blocks = []
     for cluster in clusters.values():
-        is_menu = (len(cluster) >= 2
+        key_value = (full_screen and len(cluster) >= 2 and not any(d.get('vertical') for d in cluster)
+                     and any(re.search(r'[:：]', d['txt'][:-1]) for d in cluster))
+        is_menu = key_value or (len(cluster) >= 2
                    and not any(d.get('vertical') for d in cluster)
-                   and all(len(d['txt']) <= MENU_MAX_CHARS and d['txt'].rstrip(TRAILING_NOISE)[-1:] not in SENTENCE_END
+                   and all((full_screen or len(cluster) >= MENU_MIN_LINES or len(d['txt']) <= MENU_MAX_CHARS)
+                           and d['txt'].rstrip(TRAILING_NOISE)[-1:] not in SENTENCE_END
                            for d in cluster))
         if is_menu:
             blocks.extend(([d], True) for d in cluster)
@@ -833,40 +868,183 @@ def group_dialogue_blocks(items):
             blocks.append((cluster, False))
     return sorted(blocks, key=lambda b: (min(d['y1'] for d in b[0]), min(d['x1'] for d in b[0])))
 
+def _is_furigana_of(small, big):
+    """True if the box `small` holds the furigana (reading kana) of the text in the box `big`."""
+    if small is big or small.get('is_in_name_pos') or big.get('is_in_name_pos'):
+        return False
+    # A box that read as nothing (punctuation over a logo or a blurred background) is not text with furigana:
+    # it must not swallow the real labels next to it
+    if not re.sub(r'[\s\W_]+', '', big.get('easy_txt', 'x')) or big.get('score', 1.0) < 0.1:
+        return False
+    # Detector boxes have a margin, so half-size kana can measure well over half of the text. A box of kana only (or
+    # that could hardly be read) gets a looser size limit than one holding a real word
+    furigana_like = bool(re.fullmatch(r'[぀-ヿ\s]+', small.get('easy_txt', ''))) or small.get('score', 1.0) < 0.7
+    if big.get('vertical'):
+        # The detector tends to break the furigana column into short (non-vertical) pieces
+        if small['w'] >= (0.75 if furigana_like else 0.6) * big['w'] or small['h'] > big['h']:
+            return False
+        near_right = small['x1'] >= big['x2'] - 0.4 * big['w'] and small['x1'] - big['x2'] < big['w']
+        overlap = min(small['y2'], big['y2']) - max(small['y1'], big['y1'])
+        return near_right and overlap >= 0.5 * small['h']
+    if small.get('vertical') or small['h'] >= (0.7 if furigana_like else 0.6) * big['h'] or small['w'] > big['w']:
+        return False
+    above = small['y2'] <= big['y1'] + 0.4 * big['h'] and big['y1'] - small['y2'] < big['h']
+    inside = small['x1'] >= big['x1'] - 0.5 * big['h'] and small['x2'] <= big['x2'] + 0.5 * big['h']
+    return above and inside
+
 def drop_furigana(items):
     """
     Discards small furigana boxes (reading kana) attached to a larger text box:
     in horizontal lines they sit above it; in vertical columns, to its right. They confuse the
     OCR of the main text and would only show up as extra subtitles in the translation.
     """
-    def is_furigana_of(small, big):
-        if small is big or small.get('is_in_name_pos') or big.get('is_in_name_pos'):
-            return False
-        if big.get('vertical'):
-            # The detector tends to break the furigana column into short (non-vertical) pieces
-            if small['w'] >= 0.6 * big['w'] or small['h'] > big['h']:
-                return False
-            near_right = small['x1'] >= big['x2'] - 0.4 * big['w'] and small['x1'] - big['x2'] < big['w']
-            overlap = min(small['y2'], big['y2']) - max(small['y1'], big['y1'])
-            return near_right and overlap >= 0.5 * small['h']
-        if small.get('vertical') or small['h'] >= 0.6 * big['h'] or small['w'] > big['w']:
-            return False
-        above = small['y2'] <= big['y1'] + 0.4 * big['h'] and big['y1'] - small['y2'] < big['h']
-        inside = small['x1'] >= big['x1'] - 0.5 * big['h'] and small['x2'] <= big['x2'] + 0.5 * big['h']
-        return above and inside
+    return [s for s in items if not any(_is_furigana_of(s, b) for b in items)]
 
-    return [s for s in items if not any(is_furigana_of(s, b) for b in items)]
-
-def split_vertical_columns(pil_img):
+def drop_enclosing_boxes(items):
     """
-    Splits a vertical text box into columns (right to left) using the ink gaps
-    between them. Very narrow columns next to a main column are treated
-    as furigana and discarded. If it does not find more than one column, returns the original image.
+    Discards a detected box that wraps two or more other boxes (CRAFT sometimes draws one polygon across several
+    labels of a menu): its reading is a mix of them and it would hide the real boxes inside.
+    The furigana pieces of a vertical column overlap it and do not count.
+    """
+    def area(d):
+        return max(1, d['w'] * d['h'])
+
+    def inside(small, big):
+        w = min(small['x2'], big['x2']) - max(small['x1'], big['x1'])
+        h = min(small['y2'], big['y2']) - max(small['y1'], big['y1'])
+        return w > 0 and h > 0 and w * h >= 0.6 * area(small)
+
+    def encloses_several(big):
+        return sum(1 for s in items if s is not big and area(s) < area(big) and inside(s, big)
+                   and not (big.get('vertical') and _is_furigana_of(s, big))) >= 2
+
+    return [b for b in items if not encloses_several(b)]
+
+def is_vertical_text(pil_img):
+    """True if the image of a text box holds vertical text: a tall box, or a squarer block of several tall columns."""
+    w, h = pil_img.size
+    if is_vertical_box(w, h):
+        return True
+    if h > 0.9 * w and w >= 40:
+        columns = split_vertical_columns(pil_img)
+        return len(columns) >= 2 and all(c.height > 2.0 * c.width for c in columns)
+    return False
+
+def align_rows(boxes):
+    """
+    Gives the pieces of one row of text ([x1, x2, y1, y2], changed in place) the same top and bottom. The detector boxes
+    each piece on its own, a few pixels higher or lower, which could put the right half of a line before the left one.
+    """
+    rows = []
+    for box in sorted((b for b in boxes if not is_vertical_box(b[1] - b[0], b[3] - b[2])), key=lambda b: b[2] + b[3]):
+        centre = (box[2] + box[3]) / 2
+        if rows and abs(centre - (rows[-1][0][2] + rows[-1][0][3]) / 2) < 0.5 * (box[3] - box[2]):
+            rows[-1].append(box)
+        else:
+            rows.append([box])
+    for row in rows:
+        top, bottom = min(b[2] for b in row), max(b[3] for b in row)
+        for box in row:
+            box[2], box[3] = top, bottom
+
+def _ink_mask(gray):
+    """Pixels that stand apart from the background (works for light or dark text)."""
+    dev = np.abs(gray.astype(np.int16) - int(np.median(gray))).astype(np.uint8)
+    _, ink = cv2.threshold(dev, 0, 1, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    return ink
+
+def _runs(mask):
+    """(start, end) of each stretch of True values."""
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], np.asarray(mask, np.int8), [0]))))
+    return list(zip(edges[::2].tolist(), edges[1::2].tolist()))
+
+def _character_spans(inked, width):
+    """
+    (character size, [top, end] of each character) of a column, from which of its rows have ink. The size is the column
+    width or, in fonts whose characters are taller than wide, the height of its tall pieces. Pieces that fit in one
+    character are joined, closest first (the dot of う goes with its body, not with the character above); a stretch of
+    touching characters is cut into equal parts.
+    """
+    runs = _runs(inked)
+    heights = [end - top for top, end in runs if end - top <= 1.3 * width]
+    size = max(8, int(round(max(1.05 * width, np.percentile(heights, 90) if heights else 0))))
+    spans = []
+    for top, end in runs:
+        parts = round((end - top) / size) if end - top > 1.3 * size else 1
+        edges = np.linspace(top, end, parts + 1).astype(int).tolist()
+        spans.extend([a, b] for a, b in zip(edges[:-1], edges[1:]))
+    while True:
+        fitting = [(spans[i + 1][0] - spans[i][1], i) for i in range(len(spans) - 1)
+                   if spans[i + 1][1] - spans[i][0] <= 1.15 * size]
+        if not fitting:
+            return size, spans
+        i = min(fitting)[1]
+        spans[i:i + 2] = [[spans[i][0], spans[i + 1][1]]]
+
+def column_to_line(column):
+    """
+    Rebuilds one column of vertical Japanese as a horizontal line: cuts it into characters and puts them side by side,
+    moving punctuation and small kana to where horizontal text has them and laying the long-vowel mark down.
+    """
+    rgb = np.array(column.convert('RGB'))
+    ink = _ink_mask(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+    rows, cols = np.flatnonzero(ink.any(axis=1)), np.flatnonzero(ink.any(axis=0))
+    if not len(rows) or not len(cols):
+        return column.convert('RGB')
+    left, right = cols[0], cols[-1] + 1
+    size, spans = _character_spans(ink[:, left:right].any(axis=1), right - left)
+    background = np.median(rgb.reshape(-1, 3), axis=0).astype(np.uint8)
+
+    side = max([size] + [end - top for top, end in spans])
+    cells = []
+    for top, end in spans:
+        part = ink[top:end, left:right]
+        ys, xs = np.flatnonzero(part.any(axis=1)), np.flatnonzero(part.any(axis=0))
+        if not len(ys):
+            continue
+        glyph = rgb[top + ys[0]:top + ys[-1] + 1, left + xs[0]:left + xs[-1] + 1]
+        gh, gw = glyph.shape[:2]
+        cell = np.full((side, side, 3), background, np.uint8)
+        strokes = _runs(ink[top + ys[0]:top + ys[-1] + 1, left:right].any(axis=1))
+        exclamation = len(strokes) == 2 and strokes[0][1] - strokes[0][0] > 2 * (strokes[1][1] - strokes[1][0])
+        if gh > 2.2 * gw and gh > 0.45 * size and not exclamation:  # ー, …, — are drawn upright in a column
+            glyph = np.rot90(glyph)
+            gh, gw = gw, gh
+        gh, gw = min(gh, side), min(gw, side)
+        x, y = (side - gw) // 2, (side - gh) // 2
+        if max(gh, gw) < 0.75 * size and (xs[0] + xs[-1]) / 2 > 0.54 * (right - left):
+            y = side - gh - side // 10  # small kana sit low in a line; 、 and 。 also go to the left
+            if max(gh, gw) < 0.45 * size:
+                x = side // 10
+        cell[y:y + gh, x:x + gw] = glyph[:gh, :gw]
+        cells.append(cell)
+    if not cells:
+        return column.convert('RGB')
+    line = np.concatenate(cells, axis=1)
+    pad = max(4, size // 6)
+    line = cv2.copyMakeBorder(line, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=[int(v) for v in background])
+    return Image.fromarray(line)
+
+_KANA = r'[ぁ-ゖァ-ヺ]'
+_LONG_VOWEL_LOOKALIKES = r'一\-－—―'
+# 一 read where ー was written. It is a real 一 before a kanji or a counter (あと一つ), so: after katakana, unless a kanji
+# or a number follows; after hiragana, only before other kana (but つ) or at the end of a phrase
+_LONG_VOWEL = re.compile(
+    rf'(?<=[ァ-ヺ])[{_LONG_VOWEL_LOOKALIKES}](?![一-鿿0-9０-９A-Za-z])'
+    rf'|(?<=[ぁ-ゖ])[{_LONG_VOWEL_LOOKALIKES}](?=(?!つ){_KANA}|[♪！？!?。、」』）)\s]|$)')
+
+def fix_long_vowel(text):
+    return _LONG_VOWEL.sub('ー', text)
+
+def vertical_column_ranges(pil_img):
+    """
+    (left, right) of each column of a vertical text box, right to left, found from the ink gaps between them. Narrow
+    columns next to a main one are treated as furigana and left out. The whole width if there is nothing to split.
     """
     gray = np.array(pil_img.convert("L"), dtype=np.uint8)
     h, w = gray.shape
     if w < 12:
-        return [pil_img]
+        return [(0, w)]
 
     # Ink = pixels that stand apart from the background (works for light or dark text)
     dev = np.abs(gray.astype(np.int16) - int(np.median(gray))).astype(np.uint8)
@@ -885,29 +1063,40 @@ def split_vertical_columns(pil_img):
     if start is not None:
         segments.append([start, w])
     if len(segments) < 2:
-        return [pil_img]
+        return [(0, w)]
 
-    # Joins pieces separated by tiny gaps (spaces inside the same character)
+    # Joins pieces separated by tiny gaps (spaces inside the same character). A narrow piece that sticks out to the
+    # right of a full-width column is its furigana, however close: it stays apart and is discarded below
     widest = max(b - a for a, b in segments)
-    merged = [segments[0]]
+    merged = [list(segments[0])]
     for a, b in segments[1:]:
-        if a - merged[-1][1] < 0.15 * widest:
+        start, end = merged[-1]
+        furigana = end - start >= 0.8 * widest and b - a < 0.55 * widest and b - start > 1.2 * widest
+        if a - end < 0.15 * widest and not furigana:
             merged[-1][1] = b
         else:
             merged.append([a, b])
     if len(merged) < 2:
-        return [pil_img]
+        return [(0, w)]
 
     # Discards narrow columns (furigana or noise)
     widest = max(b - a for a, b in merged)
-    merged = [(a, b) for a, b in merged if (b - a) >= 0.45 * widest]
-    if len(merged) < 2 and merged and (merged[0][1] - merged[0][0]) >= w * 0.9:
-        return [pil_img]
+    kept = [i for i, (a, b) in enumerate(merged) if (b - a) >= 0.55 * widest]
+    if len(kept) == 1 and merged[kept[0]][1] - merged[kept[0]][0] >= w * 0.9:
+        return [(0, w)]
 
-    columns = []
-    for a, b in sorted(merged, key=lambda s: -s[0]):  # right to left
-        columns.append(pil_img.crop((max(0, a - 4), 0, min(w, b + 4), h)))
-    return columns
+    ranges = []
+    for i in reversed(kept):  # right to left
+        a, b = merged[i]
+        # The margin around a column never reaches into its neighbour, discarded or not
+        left = max(0, a - 4, merged[i - 1][1] if i else 0)
+        right = min(w, b + 4, merged[i + 1][0] if i + 1 < len(merged) else w)
+        ranges.append((left, right))
+    return ranges
+
+def split_vertical_columns(pil_img):
+    """The images of the columns of a vertical text box, right to left (see `vertical_column_ranges`)."""
+    return [pil_img.crop((left, 0, right, pil_img.height)) for left, right in vertical_column_ranges(pil_img)]
 
 def _is_jp_char(c):
     return unicodedata.name(c, '').startswith(('HIRAGANA', 'KATAKANA', 'CJK'))
@@ -950,7 +1139,36 @@ def strip_latin_runs(text):
     cleaned = re.sub(f"[{latin}][{latin}．，！？’'-]{{5,}}", '', text)
     return cleaned.strip() if contains_japanese(cleaned) else text
 
-def is_english_subtitle(easy_txt, manga_txt):
+def drop_garbage_boxes(items):
+    """
+    Discards a wide, unreadable box (score ~0) that is much taller than the rest: CRAFT outlines a patch of background
+    or a stack of labels and the reading is a mix of the text inside it.
+    """
+    if len(items) < 4:
+        return items
+    typical = float(np.median([d['h'] for d in items]))
+    return [d for d in items
+            if not (d['score'] < 0.1 and d['h'] > 2.5 * typical and not is_vertical_box(d['w'], d['h']))]
+
+# Label text ending in a half-width キー that the recognizer reads as "t-", "t－" or "は－"
+_KEY_SUFFIX = re.compile(r'(?:(?<=[A-Za-zＡ-Ｚａ-ｚ])[tｔＴ＃#]|(?<=[）)])[はほt$])[-－ー]$')
+
+def clean_menu_label(easy_txt, manga_txt):
+    """
+    Fixes the two recurring misreadings of a menu label: the ending キー, and the key cap (ESC, TAB, F) drawn after a
+    label, which is read as a few stray characters after a separator.
+    """
+    text = _KEY_SUFFIX.sub('キー', manga_txt)
+    text = re.sub(r'(?<=[ァ-ヶ])-(?=[ァ-ヶ])', 'ー', text)
+    if re.search(r'[:：]\s*[^\sぁ-ヿ]{1,6}$', easy_txt):
+        # EasyOCR saw the colon and then only the key cap (not kana: "難易度：らくらく" is a label with its value)
+        cut = re.sub(r'[：・、][^：・、]{1,5}$', '', text)
+        tail = text[len(cut):]
+        if cut and not re.fullmatch(r'[：・、][一-龯]', tail):  # a single kanji after the colon is a value (属性：土)
+            text = cut
+    return re.sub(r'[：、]\s*[「｜\[［]\S{0,2}$', '：', text)
+
+def is_english_subtitle(easy_txt, manga_txt, full_screen=False):
     """
     Identifies whether the box is a subtitle or English text that must be ignored in the JP translation.
     """
@@ -962,7 +1180,9 @@ def is_english_subtitle(easy_txt, manga_txt):
     norm_manga = unicodedata.normalize('NFKC', manga_txt).strip()
     latin_chars_manga = sum(1 for c in norm_manga if c.isascii() and c.isalpha())
     jp_chars_manga = len(re.findall(jp_pattern, norm_manga))
-    if latin_chars_manga >= 4 and latin_chars_manga > jp_chars_manga:
+    # On a whole screen, labels that mix Latin letters with kana (ADD1(L2)キー, Skipキー) are menu text, not a subtitle:
+    # an English line read by MangaOCR keeps at most one stray kana
+    if latin_chars_manga >= 4 and latin_chars_manga > jp_chars_manga and not (full_screen and jp_chars_manga >= 2):
         return True
 
     # 2. EasyOCR saw only Latin letters in the box
@@ -975,12 +1195,307 @@ def is_english_subtitle(easy_txt, manga_txt):
 
     return False
 
-class MangaOCREngine(BaseOCREngine):
+# A digit between two kana is a kana the PaddleOCR recognizer confused with a digit (フ read as 7, ト as 卜...)
+_KANA_DIGIT = re.compile(r'[぀-ヿ][0-9０-９]|[0-9０-９][぀-ヿ]')
+# PaddleOCR's confidence from which its reading of a menu label is trusted over MangaOCR's
+SECOND_OPINION_MIN_SCORE = 0.9
+
+_SMALL_KANA = str.maketrans('ぁぃぅぇぉっゃゅょァィゥェォッャュョ', 'あいうえおつやゆよアイウエオツヤユヨ')
+
+def _large_kana(text):
+    return text.translate(_SMALL_KANA)
+
+def choose_menu_reading(manga_txt, rapid_txt, rapid_score):
     """
-    Default engine for the Japanese script.
-    Also uses EasyOCR.
+    Chooses, for a label of a whole-screen menu, between the Japanese reader's text (`manga_txt`) and the second opinion
+    of PaddleOCR's Chinese model (`rapid_txt`). The Chinese model reads stylized UI fonts well but mistakes some kana for
+    digits or symbols, so its reading is used when it is confident and has no such digit, and the first one otherwise.
+    """
+    rapid = (rapid_txt or '').strip()
+    if not rapid or not manga_txt.strip():
+        return manga_txt or rapid
+    if _KANA_DIGIT.search(rapid) or rapid_score < SECOND_OPINION_MIN_SCORE:
+        return manga_txt
+    # PaddleOCR's model is Chinese-first: it writes some kanji in their simplified form (变, 项), which Japanese does not use
+    try:
+        rapid.encode('cp932')
+    except UnicodeEncodeError:
+        return manga_txt
+    # It also drops small kana (ウィ read as ウイ): when that is the only difference, MangaOCR's reading is the right one
+    if _large_kana(unicodedata.normalize('NFKC', manga_txt)) == _large_kana(unicodedata.normalize('NFKC', rapid)):
+        return manga_txt
+    return rapid
+
+def _in_japanese_charset(char):
+    try:
+        char.encode('cp932')
+        return True
+    except UnicodeEncodeError:
+        return False
+
+def merge_readings(newer, japanese):
+    """
+    Joins two readings of one line. PP-OCRv6 (`newer`) is more accurate but Chinese first: it can lose a dakuten
+    (閉しる for 閉じる) or write a kanji in its Chinese form (变 for 変). Where the Japanese model differs only in that,
+    its character is kept.
+    """
+    def bare(text):
+        return [unicodedata.normalize('NFD', c)[0] for c in text]
+
+    out = list(newer)
+    matcher = SequenceMatcher(None, bare(newer), bare(japanese), autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == 'equal':
+            out[i1:i2] = japanese[j1:j2]
+        elif tag == 'replace' and i2 - i1 == j2 - j1:
+            for i, j in zip(range(i1, i2), range(j1, j2)):
+                if not _in_japanese_charset(newer[i]) and _in_japanese_charset(japanese[j]):
+                    out[i] = japanese[j]
+    return "".join(out)
+
+def japanese_detector_scale(width, height):
+    """How much a capture is resized before the detector looks for Japanese text."""
+    short, long = sorted((width, height))
+    if 300 <= short < 736:
+        return 1.5  # small vertical columns are missed at the original size
+    if 1536 < long <= 2048:
+        return 1536 / long  # the menus of a 1080p screen read better a little smaller
+    return 1.0
+
+class JapaneseEngine(BaseOCREngine):
+    """
+    The Japanese pipeline: English subtitle filter, speaker name, furigana, vertical text, menus and grouping. The
+    subclasses find the text (`_detect`, `_quick_read`) and read it (`_read_strips`).
+    """
+    column_margin = 4  # px added to the sides of the box of a vertical column before it is read
+
+    def _detect(self, image_np):
+        """The grayscale frame and a list of (box, quick reading, score), the box as four [x, y] points."""
+        raise NotImplementedError
+
+    def _quick_read(self, gray, region):
+        """The quick reading of one region [x1, x2, y1, y2] of the grayscale frame, in the shape of `_detect`'s list."""
+        raise NotImplementedError
+
+    def _second_opinion(self, crops):
+        """
+        Reads the crops with RapidOCR's recognizer (no detection): a list of (text, score), or None if RapidOCR is not
+        available (its models are downloaded on first use; without them the first reading stands). Its Chinese model
+        reads the stylized labels of game menus better than the Japanese readers do in many cases.
+        """
+        if getattr(self, '_rapid_failed', False):
+            return None
+        try:
+            if getattr(self, '_rapid', None) is None:
+                self._rapid = RapidOCREngine('zh-cn')
+            outs = []
+            for crop in crops:
+                result = rapidocr_certificate_fallback(
+                    self._rapid.reader, cv2.cvtColor(np.array(crop.convert('RGB')), cv2.COLOR_RGB2BGR),
+                    use_det=False, use_cls=False, use_rec=True)
+                texts = list(result.txts) if result.txts else []
+                scores = list(result.scores) if result.scores else []
+                outs.append((''.join(texts), min(scores) if scores else 0.0))
+            return outs
+        except Exception as e:
+            self._rapid_failed = True
+            logger.warning(f"RapidOCR second opinion not available ({e}); menus are read without it.")
+            return None
+
+    def _read_name_padded(self, gray, x1, y1, x2, y2, tight_txt):
+        """
+        Re-reads the name with a side margin: the detector's tight box sometimes cuts off the first
+        or the last letter. Returns None if there is no better reading.
+        """
+        try:
+            img_h, img_w = gray.shape[:2]
+            pad_x = max(8, int(0.5 * (y2 - y1)))
+            pad_y = 3
+            region = [max(0, x1 - pad_x), min(img_w, x2 + pad_x), max(0, y1 - pad_y), min(img_h, y2 + pad_y)]
+            result = self._quick_read(gray, region)
+            if result:
+                text = result[0][1].strip()
+                if len(text) >= len(tight_txt.strip()):
+                    return text
+        except Exception as e:
+            logger.debug(f"Name re-read with margin failed: {e}")
+        return None
+
+    def extract_text_boxes(self, image_np, offset_x=0, offset_y=0, mode=MODE_DIALOGUE):
+        if image_np is None or image_np.size == 0:
+            return []
+            
+        img_h, img_w = image_np.shape[:2]
+        pil_img = Image.fromarray(image_np)
+        
+        gray, raw_res = self._detect(image_np)
+        
+        if not raw_res:
+            return []
+            
+        # Phase 1: filters the detected boxes and prepares the crops
+        pending = []
+        full_screen = img_w >= FULL_SCREEN_MIN_SIZE[0] and img_h >= FULL_SCREEN_MIN_SIZE[1]
+        
+        for item in raw_res:
+            box, easy_txt, score = item[0], item[1].strip(), item[2] if len(item) > 2 else 0.95
+            
+            # HUD button filter
+            if is_hud_element(easy_txt):
+                continue
+                
+            x1 = max(0, int(min(pt[0] for pt in box)))
+            y1 = max(0, int(min(pt[1] for pt in box)))
+            x2 = min(img_w, int(max(pt[0] for pt in box)))
+            y2 = min(img_h, int(max(pt[1] for pt in box)))
+            
+            w = max(1, x2 - x1)
+            h = max(1, y2 - y1)
+            
+            # Discards microscopic noise
+            if w < 8 or h < 8:
+                continue
+
+
+            # 1. Name/Title or Speaker identification (label anchored to the top-left corner)
+            vertical = is_vertical_text(pil_img.crop((x1, y1, x2, y2)))
+            # A page of a document has no speaker: nothing is taken for a name
+            is_in_name_pos = (mode != MODE_DOCUMENT) and (not full_screen) and (not vertical) and (x1 <= 0.15 * img_w) and (y1 <= 0.30 * img_h) and (h >= 22) and ((w / max(1, h)) <= 5.0)
+
+            
+            # 2. Ultra-fast pre-filter for English subtitles (0.00ms) BEFORE running MangaOCR:
+            if not is_in_name_pos:
+                ascii_letters = sum(1 for c in easy_txt if c.isascii() and c.isalpha())
+                jp_chars = len(re.findall(r'[぀-ゟ゠-ヿ一-龯]', easy_txt))
+                # (a label that mixes Latin letters with kana on a whole screen is read by MangaOCR first)
+                kana_label = full_screen and ((jp_chars >= 1 and bool(re.search(r'[぀-ヿ]', easy_txt)))
+                                              or bool(re.search(r'[A-Za-z]{3,}[tT]?[-ー]$', easy_txt)))
+                if score >= 0.20 and not kana_label and ((ascii_letters >= 4 and jp_chars <= 1) or (ascii_letters >= 2 and jp_chars == 0)):
+                    # Secondary subtitle discarded instantly, saving heavy inference!
+                    continue
+            
+            # Slight margin to read without cutting off the edges
+            margin = self.column_margin if vertical else 4
+            pad_x1 = max(0, x1 - margin)
+            pad_y1 = max(0, y1 - 4)
+            pad_x2 = min(img_w, x2 + margin)
+            pad_y2 = min(img_h, y2 + 4)
+            
+            pending.append({
+                'crop': pil_img.crop((pad_x1, pad_y1, pad_x2, pad_y2)),
+                'box': box, 'easy_txt': easy_txt, 'score': score,
+                'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'w': w, 'h': h,
+                'is_in_name_pos': is_in_name_pos, 'vertical': vertical
+            })
+
+        # Furigana attached to the main text does not need (and must not) be read
+        pending = drop_furigana(drop_enclosing_boxes(drop_garbage_boxes(pending)))
+
+        if not pending:
+            return []
+
+        # Phase 2: reads all the crops in a batch
+        t0 = time.perf_counter()
+        read_texts = self._read_strips([p['crop'] for p in pending], [p['vertical'] for p in pending])
+        if full_screen:
+            # A whole-screen menu has stylized labels that the reader may misread: a second opinion helps
+            horizontal = [i for i, p in enumerate(pending) if not p['vertical'] and not p['is_in_name_pos']]
+            opinions = self._second_opinion([pending[i]['crop'] for i in horizontal]) if horizontal else None
+            if opinions:
+                read_texts = list(read_texts)
+                for i, (rapid_txt, rapid_score) in zip(horizontal, opinions):
+                    read_texts[i] = choose_menu_reading(read_texts[i], fix_long_vowel(rapid_txt), rapid_score)
+        self.last_timings['ocr'] = time.perf_counter() - t0
+
+        # Phase 3: classification into name / dialogue
+        name_candidates = []
+        dialogue_items = []
+
+        for p, manga_txt in zip(pending, read_texts):
+            box, easy_txt, score = p['box'], p['easy_txt'], p['score']
+            x1, y1, x2, y2, w, h = p['x1'], p['y1'], p['x2'], p['y2'], p['w'], p['h']
+            is_in_name_pos = p['is_in_name_pos']
+
+            if is_in_name_pos:
+                # Names can be Western or Japanese
+                padded_txt = self._read_name_padded(gray, x1, y1, x2, y2, easy_txt)
+                final_name = pick_name_text(easy_txt, manga_txt, padded_txt)
+
+                if final_name:
+                    name_box = [
+                        [x1 + offset_x, y1 + offset_y],
+                        [x2 + offset_x, y1 + offset_y],
+                        [x2 + offset_x, y2 + offset_y],
+                        [x1 + offset_x, y2 + offset_y]
+                    ]
+                    name_candidates.append((name_box, final_name, score, True))
+                continue
+                
+            if full_screen:
+                manga_txt = clean_menu_label(easy_txt, manga_txt)
+
+            # Secondary filter in case it got past the pre-filter
+            if is_english_subtitle(easy_txt, manga_txt, full_screen):
+                continue
+                
+            manga_txt = strip_latin_runs(manga_txt)
+            # Version numbers, counters and other text that is not Japanese is not worth translating
+            if not contains_japanese(manga_txt):
+                continue
+            if manga_txt and manga_txt not in ['...', '…', '‥']:
+                dialogue_items.append({
+                    'box': box,
+                    'txt': manga_txt,
+                    'score': score,
+                    'x1': x1, 'y1': y1,
+                    'x2': x2, 'y2': y2,
+                    'w': w, 'h': h,
+                    'vertical': p['vertical']
+                })
+                
+        results = []
+        if name_candidates:
+            # Selects the most confident / leftmost name
+            best_name = min(name_candidates, key=lambda n: n[0][0][0])
+            results.append(best_name)
+            
+        # Each separate block of text (dialogue box, button, label) is its own result
+        for block, is_menu in group_dialogue_blocks(dialogue_items, full_screen):
+            # A lone character is a menu label (炎, 氷) on a whole screen; in a dialogue box it is a stray mark
+            if not full_screen and len(block) == 1 and len(re.sub(r'[\s\W_]+', '', block[0]['txt'])) < 2:
+                continue
+            h_ref = calculate_dominant_font_height(block)
+            block = order_dialogue_items(block, h_ref)
+
+            full_txt = " ".join([d['txt'] for d in block])
+            if is_menu:
+                full_txt = full_txt.rstrip(TRAILING_NOISE) or full_txt
+            else:
+                full_txt = clean_ocr_punctuation(full_txt)
+
+            all_boxes = [d['box'] for d in block]
+            min_x = min(min(pt[0] for pt in b) for b in all_boxes)
+            min_y = min(min(pt[1] for pt in b) for b in all_boxes)
+            max_x = max(max(pt[0] for pt in b) for b in all_boxes)
+            max_y = max(max(pt[1] for pt in b) for b in all_boxes)
+
+            d_box = [
+                [int(min_x) + offset_x, int(min_y) + offset_y],
+                [int(max_x) + offset_x, int(min_y) + offset_y],
+                [int(max_x) + offset_x, int(max_y) + offset_y],
+                [int(min_x) + offset_x, int(max_y) + offset_y]
+            ]
+            results.append((d_box, full_txt, 0.98, False))
+
+        return results
+
+class MangaOCREngine(JapaneseEngine):
+    """
+    The former Japanese reader (`japanese_reader: "mangaocr"` in config.json): MangaOCR, with EasyOCR's CRAFT detector.
+    It needs PyTorch.
     """
     def __init__(self, device='cpu'):
+        require_torch()
         import manga_ocr
         logger.info("Loading MangaOCR + CRAFT Detector...")
         self.detector, self.device = create_easyocr_reader(['ja', 'en'], device)
@@ -1031,6 +1546,7 @@ class MangaOCREngine(BaseOCREngine):
         craft = getattr(self.detector, 'detector', None)
         if craft is None or self.device not in ('cuda', 'xpu'):
             return
+        torch = require_torch()
         probe = np.zeros((128, 512, 3), dtype=np.uint8)
         cv2.putText(probe, "HELLO WORLD 123", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 2, (255, 255, 255), 4)
 
@@ -1067,6 +1583,7 @@ class MangaOCREngine(BaseOCREngine):
         sizes: each new input shape costs seconds on the first use (detector for a new frame size, recognizer for each new
         box width), and that used to land on the user's first dialogues.
         """
+        torch = require_torch()
         self.detector.readtext(np.zeros((128, 512, 3), dtype=np.uint8))
         with torch.inference_mode():
             self._recognize_batch([Image.new("RGB", (240, 48), "white")])
@@ -1082,6 +1599,7 @@ class MangaOCREngine(BaseOCREngine):
     def _warm_shape(self, width, height, full):
         """Compiles the kernels for a region size: detector (frame size), recognizer (box width x batch) and MangaOCR (batch)."""
         from PIL import ImageDraw, ImageFont
+        torch = require_torch()
         if width < 64 or height < 48:
             return
         self.extract_text_boxes(np.full((height, width, 3), 30, np.uint8))  # frame-size kernels of the detector
@@ -1129,6 +1647,8 @@ class MangaOCREngine(BaseOCREngine):
 
     def _recognize_batch(self, pil_imgs):
         """Runs MangaOCR in batches (one model pass per BATCH_SIZE crops)."""
+        torch = require_torch()
+        from manga_ocr.ocr import post_process as manga_ocr_post_process
         mocr = self.mocr
         texts = []
         for i in range(0, len(pil_imgs), self.BATCH_SIZE):
@@ -1185,6 +1705,7 @@ class MangaOCREngine(BaseOCREngine):
                     crops.append(img.crop((a, 0, b, h)))
             spans.append((start, len(crops)))
 
+        torch = require_torch()
         with torch.inference_mode():
             texts = [t.strip() for t in self._recognize_batch(crops)]
 
@@ -1207,202 +1728,93 @@ class MangaOCREngine(BaseOCREngine):
             merged[i] += text
         return merged
 
-    def _read_name_padded(self, gray, x1, y1, x2, y2, tight_txt):
-        """
-        Re-reads the name with a side margin: the detector's tight box sometimes cuts off the first
-        or the last letter. Returns None if there is no better reading.
-        """
-        try:
-            img_h, img_w = gray.shape[:2]
-            pad_x = max(8, int(0.5 * (y2 - y1)))
-            pad_y = 3
-            region = [max(0, x1 - pad_x), min(img_w, x2 + pad_x), max(0, y1 - pad_y), min(img_h, y2 + pad_y)]
-            result = self.detector.recognize(gray, horizontal_list=[region], free_list=[])
-            if result:
-                text = result[0][1].strip()
-                if len(text) >= len(tight_txt.strip()):
-                    return text
-        except Exception as e:
-            logger.debug(f"Name re-read with margin failed: {e}")
-        return None
+class RapidJapaneseEngine(JapaneseEngine):
+    """
+    Default engine for Japanese: RapidOCR (PP-OCR on ONNX Runtime) inside the Japanese pipeline. It does not need
+    PyTorch and runs on the CPU. The Japanese PP-OCRv4 model makes the first pass, which the filters work on; the final
+    reading is PP-OCRv6's, corrected by it (`merge_readings`). The recognizers only read horizontal lines, so a vertical
+    column is first rebuilt as one (`column_to_line`).
+    """
+    column_margin = 0  # `_detect` already gives the columns their margin; more would bring the furigana back in
 
-    def extract_text_boxes(self, image_np, offset_x=0, offset_y=0, mode=MODE_DIALOGUE):
-        if image_np is None or image_np.size == 0:
-            return []
-            
-        img_h, img_w = image_np.shape[:2]
-        pil_img = Image.fromarray(image_np)
-        
-        # 1. Geometric box detection with CRAFT, then EasyOCR's quick reading of each box (what readtext does,
-        # split so each step is timed and the grayscale frame is reused for the name re-read)
-        from easyocr.utils import reformat_input
+    def __init__(self):
+        self.rapid = RapidOCREngine('ja')
+        self.latest = RapidOCREngine('ja', latest=True)
+        self.device = self.rapid.device
+        self.last_timings = {}
+
+    def warm_up(self):
+        self.rapid.warm_up()
+        self.latest.warm_up()
+
+    def _recognize_line(self, rgb, engine=None):
+        """(text, score) of an image of one horizontal line, by the Japanese model unless another engine is given."""
+        result = rapidocr_certificate_fallback(
+            (engine or self.rapid).reader, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+            use_det=False, use_cls=False, use_rec=True)
+        if result is None or not result.txts:
+            return '', 0.0
+        return fix_long_vowel("".join(result.txts)), float(min(result.scores))
+
+    def _recognize_best(self, rgb):
+        """`_recognize_line` with both models."""
+        text, score = self._recognize_line(rgb)
+        newer, newer_score = self._recognize_line(rgb, self.latest)
+        if not newer:
+            return text, score
+        return merge_readings(newer, text), newer_score
+
+    def _read_text(self, crop, recognize=None):
+        """(text, score) of one box of text, horizontal or vertical."""
+        recognize = recognize or self._recognize_line
+        if not is_vertical_text(crop):
+            return recognize(np.array(crop.convert('RGB')))
+        read = [recognize(np.array(column_to_line(column))) for column in split_vertical_columns(crop)]
+        return "".join(text for text, _ in read), min((score for _, score in read), default=0.0)
+
+    def _detect(self, image_np):
         t0 = time.perf_counter()
-        img, gray = reformat_input(image_np)
-        horizontal, free = self.detector.detect(
-            img,
-            link_threshold=0.4,
-            low_text=0.4,
-            text_threshold=0.7,
-            mag_ratio=DETECT_MAG_RATIO,
-            canvas_size=DETECT_CANVAS_SIZE,
-            reformat=False,
-        )
+        img_h, img_w = image_np.shape[:2]
+        scale = japanese_detector_scale(img_w, img_h)
+        frame = image_np
+        if scale != 1.0:
+            frame = cv2.resize(image_np, None, fx=scale, fy=scale,
+                               interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_LINEAR)
+        result = rapidocr_certificate_fallback(
+            self.rapid.reader, cv2.cvtColor(frame, cv2.COLOR_RGB2BGR), use_det=True, use_cls=False, use_rec=False)
+        boxes = []
+        for box in ([] if result is None or result.boxes is None else result.boxes):
+            points = np.asarray(box) / scale
+            x1, y1 = np.maximum(points.min(axis=0), 0).astype(int)
+            x2, y2 = points.max(axis=0).astype(int)
+            if x2 > x1 and y2 > y1:
+                boxes.append([int(x1), int(x2), int(y1), int(y2)])
+        if not (img_w >= FULL_SCREEN_MIN_SIZE[0] and img_h >= FULL_SCREEN_MIN_SIZE[1]):
+            align_rows(boxes)
         t1 = time.perf_counter()
-        raw_res = self.detector.recognize(
-            gray, horizontal[0], free[0],
-            paragraph=False,
-            contrast_ths=0.1,
-            adjust_contrast=0.5,
-            batch_size=1,  # one box at a time: batching makes every new box count/width combination a slow GPU recompile
-            reformat=False,
-        )
+        gray = cv2.cvtColor(image_np, cv2.COLOR_RGB2GRAY)
+        pil_img = Image.fromarray(image_np)
+        raw_res = []
+        for x1, x2, y1, y2 in boxes:
+            crop = pil_img.crop((x1, y1, x2, y2))
+            if is_vertical_text(crop):
+                # The detector's box of a column is often much wider than its text, reaching into the next column,
+                # which would then pass for its furigana: the box is narrowed to the columns found in it
+                ranges = vertical_column_ranges(crop)
+                x1, x2 = x1 + min(left for left, _ in ranges), x1 + max(right for _, right in ranges)
+            text, score = self._read_text(pil_img.crop((x1, y1, x2, y2)))
+            raw_res.append(([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], text, score))
         self.last_timings['detect'] = t1 - t0
         self.last_timings['recognize'] = time.perf_counter() - t1
-        
-        if not raw_res:
-            return []
-            
-        # Phase 1: filters the detected boxes and prepares the crops
-        pending = []
-        
-        for item in raw_res:
-            box, easy_txt, score = item[0], item[1].strip(), item[2] if len(item) > 2 else 0.95
-            
-            # HUD button filter
-            if is_hud_element(easy_txt):
-                continue
-                
-            x1 = max(0, int(min(pt[0] for pt in box)))
-            y1 = max(0, int(min(pt[1] for pt in box)))
-            x2 = min(img_w, int(max(pt[0] for pt in box)))
-            y2 = min(img_h, int(max(pt[1] for pt in box)))
-            
-            w = max(1, x2 - x1)
-            h = max(1, y2 - y1)
-            
-            # Discards microscopic noise
-            if w < 8 or h < 8:
-                continue
+        return gray, raw_res
 
+    def _quick_read(self, gray, region):
+        x1, x2, y1, y2 = region
+        text, score = self._recognize_line(cv2.cvtColor(gray[y1:y2, x1:x2], cv2.COLOR_GRAY2RGB))
+        return [([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], text, score)]
 
-            # 1. Name/Title or Speaker identification (label anchored to the top-left corner)
-            vertical = is_vertical_box(w, h)
-            if not vertical and h > 0.9 * w and w >= 40:
-                # A nearly square box may be a block of several vertical columns
-                columns = split_vertical_columns(pil_img.crop((x1, y1, x2, y2)))
-                vertical = len(columns) >= 2 and all(c.height > 2.0 * c.width for c in columns)
-            full_screen = img_w >= FULL_SCREEN_MIN_SIZE[0] and img_h >= FULL_SCREEN_MIN_SIZE[1]
-            # A page of a document has no speaker: nothing is taken for a name
-            is_in_name_pos = (mode != MODE_DOCUMENT) and (not full_screen) and (not vertical) and (x1 <= 0.15 * img_w) and (y1 <= 0.30 * img_h) and (h >= 22) and ((w / max(1, h)) <= 5.0)
-
-            
-            # 2. Ultra-fast pre-filter for English subtitles (0.00ms) BEFORE running MangaOCR:
-            if not is_in_name_pos:
-                ascii_letters = sum(1 for c in easy_txt if c.isascii() and c.isalpha())
-                jp_chars = len(re.findall(r'[぀-ゟ゠-ヿ一-龯]', easy_txt))
-                if score >= 0.20 and ((ascii_letters >= 4 and jp_chars <= 1) or (ascii_letters >= 2 and jp_chars == 0)):
-                    # Secondary subtitle discarded instantly, saving heavy inference!
-                    continue
-            
-            # Slight margin to read without cutting off the edges
-            pad_x1 = max(0, x1 - 4)
-            pad_y1 = max(0, y1 - 4)
-            pad_x2 = min(img_w, x2 + 4)
-            pad_y2 = min(img_h, y2 + 4)
-            
-            pending.append({
-                'crop': pil_img.crop((pad_x1, pad_y1, pad_x2, pad_y2)),
-                'box': box, 'easy_txt': easy_txt, 'score': score,
-                'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'w': w, 'h': h,
-                'is_in_name_pos': is_in_name_pos, 'vertical': vertical
-            })
-
-        # Furigana attached to the main text does not need (and must not) be read
-        pending = drop_furigana(pending)
-
-        if not pending:
-            return []
-
-        # Phase 2: reads all the crops in a batch
-        t0 = time.perf_counter()
-        read_texts = self._read_strips([p['crop'] for p in pending], [p['vertical'] for p in pending])
-        self.last_timings['ocr'] = time.perf_counter() - t0
-
-        # Phase 3: classification into name / dialogue
-        name_candidates = []
-        dialogue_items = []
-
-        for p, manga_txt in zip(pending, read_texts):
-            box, easy_txt, score = p['box'], p['easy_txt'], p['score']
-            x1, y1, x2, y2, w, h = p['x1'], p['y1'], p['x2'], p['y2'], p['w'], p['h']
-            is_in_name_pos = p['is_in_name_pos']
-
-            if is_in_name_pos:
-                # Names can be Western or Japanese
-                padded_txt = self._read_name_padded(gray, x1, y1, x2, y2, easy_txt)
-                final_name = pick_name_text(easy_txt, manga_txt, padded_txt)
-
-                if final_name:
-                    name_box = [
-                        [x1 + offset_x, y1 + offset_y],
-                        [x2 + offset_x, y1 + offset_y],
-                        [x2 + offset_x, y2 + offset_y],
-                        [x1 + offset_x, y2 + offset_y]
-                    ]
-                    name_candidates.append((name_box, final_name, score, True))
-                continue
-                
-            # Secondary filter in case it got past the pre-filter
-            if is_english_subtitle(easy_txt, manga_txt):
-                continue
-                
-            manga_txt = strip_latin_runs(manga_txt)
-            # Version numbers, counters and other text that is not Japanese is not worth translating
-            if not contains_japanese(manga_txt):
-                continue
-            if manga_txt and manga_txt not in ['...', '…', '‥']:
-                dialogue_items.append({
-                    'box': box,
-                    'txt': manga_txt,
-                    'score': score,
-                    'x1': x1, 'y1': y1,
-                    'x2': x2, 'y2': y2,
-                    'w': w, 'h': h,
-                    'vertical': p['vertical']
-                })
-                
-        results = []
-        if name_candidates:
-            # Selects the most confident / leftmost name
-            best_name = min(name_candidates, key=lambda n: n[0][0][0])
-            results.append(best_name)
-            
-        # Each separate block of text (dialogue box, button, label) is its own result
-        for block, is_menu in group_dialogue_blocks(dialogue_items):
-            h_ref = calculate_dominant_font_height(block)
-            block = order_dialogue_items(block, h_ref)
-
-            full_txt = " ".join([d['txt'] for d in block])
-            if is_menu:
-                full_txt = full_txt.rstrip(TRAILING_NOISE) or full_txt
-            else:
-                full_txt = clean_ocr_punctuation(full_txt)
-
-            all_boxes = [d['box'] for d in block]
-            min_x = min(min(pt[0] for pt in b) for b in all_boxes)
-            min_y = min(min(pt[1] for pt in b) for b in all_boxes)
-            max_x = max(max(pt[0] for pt in b) for b in all_boxes)
-            max_y = max(max(pt[1] for pt in b) for b in all_boxes)
-
-            d_box = [
-                [int(min_x) + offset_x, int(min_y) + offset_y],
-                [int(max_x) + offset_x, int(min_y) + offset_y],
-                [int(max_x) + offset_x, int(max_y) + offset_y],
-                [int(min_x) + offset_x, int(max_y) + offset_y]
-            ]
-            results.append((d_box, full_txt, 0.98, False))
-
-        return results
+    def _read_strips(self, pil_imgs, vertical=None):
+        return [self._read_text(img, self._recognize_best)[0] for img in pil_imgs]
 
 # ==========================================
 # 2. TRANSLATION ENGINE AND MANAGER (FACTORY)
@@ -1790,7 +2202,9 @@ class TranslationEngine:
                     + "\n".join(f"- {k} → {v}" for k, v in terms.items())
                 )
 
-            translated, number, keys, limited = self._groq_complete(system_prompt, text)
+            # A line of dialogue is short; a whole paragraph of a document needs room, or it comes back cut
+            budget = min(4096, max(150, int(len(text) * 1.6) + 100))
+            translated, number, keys, limited = self._groq_complete(system_prompt, text, budget)
             if translated:
                 return translated, info('Groq', key=number, keys=keys)
 
@@ -1817,20 +2231,25 @@ class OCRTranslator:
     """
     System facade / manager:
     Creates the ideal engine and handles the cache and the translation.
-    - source_lang == 'ja': Uses MangaOCREngine (MangaOCR + CRAFT Detector that drops EN subtitles)
+    - source_lang == 'ja': Uses RapidJapaneseEngine, or MangaOCREngine with japanese_reader='mangaocr'
     - languages in `languages._RAPIDOCR` (Chinese, Korean, English, Portuguese, Spanish): Uses RapidOCREngine
     - any other language: Uses EasyOCREngine
     """
     def __init__(self, source_lang='ja', target_lang='en', device_preference='auto', groq_models=None,
-                 context_lines=3, warm_shapes=None):
+                 context_lines=3, warm_shapes=None, japanese_reader='rapidocr'):
+        mangaocr = source_lang == 'ja' and japanese_reader == 'mangaocr'
+        if rapidocr_language(source_lang) and not mangaocr:
+            device_preference = 'cpu'  # RapidOCR only runs on the CPU, and looking for a GPU would load PyTorch
         device, device_label = resolve_device(device_preference)
         logger.info(f"Initializing Translator... (device: {device_label})")
         
         self.source_lang = source_lang
         self.target_lang = target_lang
         
-        if source_lang == 'ja':
+        if mangaocr:
             self.engine = MangaOCREngine(device=device)
+        elif source_lang == 'ja':
+            self.engine = RapidJapaneseEngine()
         elif rapidocr_language(source_lang):
             self.engine = RapidOCREngine(lang=source_lang, device=device)
         else:
@@ -2124,6 +2543,21 @@ class OCRTranslator:
         boxes = document_blocks(items, calculate_dominant_font_height(items), page_width, 1.0, 0, 0,
                                 sep=" " if joins_with_space(self.source_lang) else "")
         return self.process_image(None, region_key=region_key, scene_lock=False, mode=MODE_DOCUMENT, prefetched_boxes=boxes)
+
+    def translate_paragraphs(self, texts, region_key=None):
+        """
+        Translates whole paragraphs of a document, with no OCR and no regrouping. Returns a list aligned with `texts`:
+        the translation, or None for one with nothing to translate (a number, text that is not in the source language).
+        """
+        out = [None] * len(texts)
+        boxes = [([[i, 0], [i + 1, 0], [i + 1, 1], [i, 1]], text, 1.0, False) for i, text in enumerate(texts)
+                 if any(c.isalpha() for c in text)]
+        if not boxes:
+            return out
+        for result in self.process_image(None, region_key=region_key, scene_lock=False, mode=MODE_DOCUMENT,
+                                         prefetched_boxes=boxes) or []:
+            out[result['box'][0][0]] = result['translation']
+        return out
 
     def _translate_entries(self, pending, context, document=False):
         """

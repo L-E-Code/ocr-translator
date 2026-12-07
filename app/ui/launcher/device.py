@@ -6,7 +6,7 @@ import sys
 from PyQt6.QtWidgets import QMessageBox, QApplication
 
 from core.device import installed_gpu_names, gpu_vendor, KIND_LABELS
-from core.languages import language, rapidocr_language
+from core.languages import rapidocr_language
 from ui.i18n import tr
 from core.paths import root_path, FROZEN
 from core.version import RELEASES_URL
@@ -22,11 +22,15 @@ class DeviceMixin:
     # ------------------------------------------------------------------
     # Processing (CPU / GPU)
     # ------------------------------------------------------------------
+    def uses_gpu_reader(self):
+        """Only the former Japanese reader (MangaOCR, on PyTorch) can use a GPU; RapidOCR reads on the CPU."""
+        return self.config.get("japanese_reader") == "mangaocr"
+
     def setup_device_options(self):
-        """Detects usable GPUs in the background (PyTorch takes a while to import)."""
+        """Preloads the OCR engine and, if it can use a GPU, detects the usable ones, in the background."""
         self._last_device_index = self.combo_device.currentIndex()
         if self.runtime_probe is None:
-            self.runtime_probe = RuntimeProbe()
+            self.runtime_probe = RuntimeProbe(self.uses_gpu_reader())
             self.runtime_probe.gpus_ready.connect(self.on_gpus_detected)
             self.runtime_probe.start()
         elif self.gpus is not None:
@@ -121,12 +125,18 @@ class DeviceMixin:
         self.update_device_hint()
 
     def update_device_hint(self, *_):
-        pref = self.combo_device.currentData()
         source = self.combo_source.currentData()
-        if rapidocr_language(source):
-            # RapidOCR runs on the CPU whatever is chosen here; the choice only matters for Japanese
-            text = tr("{language} is read on the CPU (RapidOCR). The GPU is only used for Japanese.",
-                      language=tr(language(source).label))
+        # RapidOCR always runs on the CPU, so the choice is disabled unless it can matter
+        rapidocr = rapidocr_language(source) and not (source == "ja" and self.uses_gpu_reader())
+        self.combo_device.setEnabled(not rapidocr)
+        cpu = self.combo_device.findData("cpu")
+        # With MangaOCR the GPU is the faster choice: the CPU is only recommended for RapidOCR
+        self.combo_device.setItemText(cpu, "CPU" if self.uses_gpu_reader() else tr("CPU (recommended)"))
+        if not self.uses_gpu_reader() and self.combo_device.currentIndex() != cpu:
+            self.combo_device.setCurrentIndex(cpu)  # a "GPU" or "Automatic" saved before
+        pref = self.combo_device.currentData()
+        if rapidocr:
+            text = tr("Reading uses the CPU, the best option.")
         elif self.gpus:
             kind, name = self.gpus[0]
             if pref == "cpu":

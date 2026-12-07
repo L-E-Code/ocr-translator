@@ -12,9 +12,31 @@ logger = get_logger("Device")
 KIND_LABELS = {"cuda": "CUDA", "xpu": "Intel XPU", "mps": "Apple MPS", "cpu": "CPU"}
 
 
+_torch_error = None
+
+
+def load_torch():
+    """
+    Imports PyTorch, always failing with the first error: a second `import torch` after a failure raises an unrelated
+    message ("can only be initialized once") that would hide why it did not load.
+    """
+    global _torch_error
+    if _torch_error is None:
+        try:
+            import torch  # imported here: torch is heavy and the interface must not wait for it on startup
+            return torch
+        except (ImportError, OSError) as error:  # OSError: Windows refused to load one of its DLLs
+            _torch_error = error
+    raise _torch_error
+
+
 def available_gpus():
     """Lists [(kind, name)] of the GPUs the installed PyTorch can use."""
-    import torch  # imported here: torch is heavy and the interface must not wait for it on startup
+    try:
+        torch = load_torch()
+    except (ImportError, OSError) as error:
+        logger.warning(f"PyTorch could not be loaded, so no GPU is available ({error}).")
+        return []
     gpus = []
     try:
         if torch.cuda.is_available():

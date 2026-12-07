@@ -18,6 +18,7 @@ from core.reading_modes import MODE_DIALOGUE, MODE_DOCUMENT
 from ui import card_render
 from ui.batch_preview import PreviewDialog
 from ui.batch_worker import BatchWorker
+from ui.pdf_overlay import PdfOverlay
 from ui.region_picker import pick_region, region_text
 from ui.i18n import tr
 from ui.ui_theme import Card, icon, set_variant, TEXT, WARN, ON_ACCENT
@@ -118,13 +119,21 @@ class ImageBatchWindow(QWidget):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             row.addWidget(b)
         files.body.addLayout(row)
-        hint = QLabel(tr("Images (PNG, JPG, WebP, BMP, TIFF, GIF), PDF and CBZ. Drag files here or press Ctrl+V to paste an image. Double-click a finished file to compare."))
+        hint = QLabel(tr("Images (PNG, JPG, WebP, BMP, TIFF, GIF), PDF, Word (DOCX), text (TXT, MD) and CBZ. Drag files here or press Ctrl+V to paste an image. Double-click a finished file to compare."))
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         files.body.addWidget(hint)
         content_layout.addWidget(files, 1)
 
         self.docs = Card(tr("Documents"))
+        self.lbl_documents = QLabel(tr("PDF, Word and text files become new documents with the translation as real text, which you can select and copy."))
+        self.lbl_documents.setObjectName("hint")
+        self.lbl_documents.setWordWrap(True)
+        self.docs.body.addWidget(self.lbl_documents)
+        self.chk_pictures = QCheckBox(tr("Also translate the text inside images"))
+        self.chk_pictures.setToolTip(tr("Reads the pictures of PDF and Word files and draws the translation over them. Without it they are copied as they are."))
+        self.chk_pictures.toggled.connect(self.save_settings)
+        self.docs.body.addWidget(self.chk_pictures)
         pages_row = QHBoxLayout()
         pages_row.setSpacing(8)
         self.lbl_pages = QLabel(tr("PDF pages"))
@@ -192,7 +201,7 @@ class ImageBatchWindow(QWidget):
         self.lbl_style = QLabel(tr("Style"))
         self.lbl_style.setObjectName("muted")
         self.combo_style = QComboBox()
-        self.combo_style.addItem(tr("Over the original (cards on images, rewritten text on documents)"), card_render.STYLE_CARD)
+        self.combo_style.addItem(tr("In place (real text in documents, drawn over images)"), card_render.STYLE_CARD)
         self.combo_style.addItem(tr("Text strip below the image"), card_render.STYLE_STRIP)
         self.combo_style.currentIndexChanged.connect(self.save_settings)
         style_row.addWidget(self.lbl_style)
@@ -280,6 +289,7 @@ class ImageBatchWindow(QWidget):
         self.combo_quality.setCurrentIndex(max(0, self.combo_quality.findData(config["batch_pdf_dpi"])))
         self.chk_png.setChecked(config["batch_also_png"])
         self.chk_ocr.setChecked(config["batch_always_ocr"])
+        self.chk_pictures.setChecked(config["batch_translate_pictures"])
         self.region = config["batch_region"]
         self.chk_region.blockSignals(True)
         self.chk_region.setChecked(config["batch_use_region"] and self.region is not None)
@@ -298,6 +308,7 @@ class ImageBatchWindow(QWidget):
             "batch_pdf_dpi": self.combo_quality.currentData(),
             "batch_also_png": self.chk_png.isChecked(),
             "batch_always_ocr": self.chk_ocr.isChecked(),
+            "batch_translate_pictures": self.chk_pictures.isChecked(),
             "batch_use_region": self.chk_region.isChecked(),
             "batch_region": self.region,
             "batch_export_images": self.chk_images.isChecked(),
@@ -327,9 +338,9 @@ class ImageBatchWindow(QWidget):
 
     def choose_region(self):
         """Draws the area on the first page of the list. Returns True if an area is now set."""
-        files = self.paths()
+        files = [p for p in self.paths() if not inputs.is_text_document(p)]  # Word and text files have no area
         if not files:
-            QMessageBox.information(self, tr("Translate files"), tr("Add at least one file."))
+            QMessageBox.information(self, tr("Translate files"), tr("Add at least one image or PDF."))
             return False
         try:
             page = next(inputs.iter_pages(files[0]))
@@ -365,11 +376,11 @@ class ImageBatchWindow(QWidget):
         self.mode_touched = True
 
     def follow_first_file(self):
-        """Until the user chooses, a PDF or a comic archive as first file means document mode; images, dialogue."""
+        """Until the user chooses, a document or a comic archive as first file means document mode; images, dialogue."""
         files = self.paths()
         if self.mode_touched or not files:
             return
-        document = inputs.is_pdf(files[0]) or inputs.is_archive(files[0])
+        document = inputs.is_pdf(files[0]) or inputs.is_archive(files[0]) or inputs.is_text_document(files[0])
         self.combo_mode.setCurrentIndex(self.combo_mode.findData(MODE_DOCUMENT if document else MODE_DIALOGUE))
 
     def add_paths(self, new_paths):
@@ -393,11 +404,15 @@ class ImageBatchWindow(QWidget):
         """The document options only show when the list has a file they apply to."""
         files = self.paths()
         has_pdf = any(inputs.is_pdf(p) for p in files)
-        has_document = has_pdf or any(inputs.is_archive(p) for p in files)
+        has_pages = has_pdf or any(inputs.is_archive(p) for p in files)
+        has_rewritable = has_pdf or any(inputs.is_text_document(p) for p in files)
+        has_pictures = has_pdf or any(p.lower().endswith(".docx") for p in files)
         for w in (self.lbl_pages, self.edit_pages, self.lbl_quality, self.combo_quality, self.chk_ocr):
             w.setVisible(has_pdf)
-        self.chk_png.setVisible(has_document)
-        self.docs.setVisible(has_document)
+        self.chk_png.setVisible(has_pages)
+        self.lbl_documents.setVisible(has_rewritable)
+        self.chk_pictures.setVisible(has_pictures)
+        self.docs.setVisible(has_pages or has_rewritable)
 
     def set_row_status(self, path, status):
         for i in range(self.list_files.count()):
@@ -415,7 +430,7 @@ class ImageBatchWindow(QWidget):
 
     def add_files(self):
         patterns = " ".join(f"*{ext}" for ext in inputs.SUPPORTED_EXTENSIONS)
-        files, _ = QFileDialog.getOpenFileNames(self, tr("Choose files"), self.last_dir or "", f"{tr('Images')} ({patterns})")
+        files, _ = QFileDialog.getOpenFileNames(self, tr("Choose files"), self.last_dir or "", f"{tr('Supported files')} ({patterns})")
         if files:
             self.remember_dir(files[0])
             self.add_paths(files)
@@ -532,7 +547,7 @@ class ImageBatchWindow(QWidget):
             self.lbl_style.setEnabled(False)
         self.btn_cancel.setEnabled(busy)
         self.chk_region.setEnabled(not busy)
-        for w in (self.edit_pages, self.combo_quality, self.chk_png, self.chk_ocr, self.combo_mode):
+        for w in (self.edit_pages, self.combo_quality, self.chk_png, self.chk_ocr, self.chk_pictures, self.combo_mode):
             w.setEnabled(not busy)
         self.refresh_region_label()
         self.refresh_retry_button()
@@ -566,7 +581,8 @@ class ImageBatchWindow(QWidget):
             self.set_row_status(path, "waiting")
         self.expected = self.count_pages(files, pages)
         total_pages = sum(self.expected.values())
-        if self.combo_mode.currentData() == MODE_DOCUMENT and total_pages > LARGE_BATCH_PAGES:
+        has_text_files = any(inputs.is_text_document(p) for p in files)
+        if (self.combo_mode.currentData() == MODE_DOCUMENT or has_text_files) and total_pages > LARGE_BATCH_PAGES:
             answer = QMessageBox.question(
                 self, tr("Translate files"),
                 tr("About {pages} pages will be read in document mode. Every block of text is one translation request, "
@@ -598,12 +614,16 @@ class ImageBatchWindow(QWidget):
     def on_engine_ready(self, engine):
         files = self.run_files
         render = self.make_renderer() if self.chk_images.isChecked() else None
+        # With the "in place" style a PDF becomes a new PDF with real text; the strip style keeps pictures of the pages
+        real_text = render is not None and self.combo_style.currentData() == card_render.STYLE_CARD
         region = tuple(self.region) if self.chk_region.isChecked() and self.region else None
         self.worker = BatchWorker(engine, files, region=region, share_context=self.chk_share.isChecked(), render=render,
                                   out_dir=self.out_dir_used, target_lang=getattr(engine, "target_lang", ""),
                                   pdf_dpi=self.combo_quality.currentData(),
                                   pages=self.edit_pages.text().strip() or None, also_png=self.chk_png.isChecked(),
-                                  mode=self.combo_mode.currentData(), always_ocr=self.chk_ocr.isChecked())
+                                  mode=self.combo_mode.currentData(), always_ocr=self.chk_ocr.isChecked(),
+                                  overlay_factory=PdfOverlay if real_text else None,
+                                  translate_pictures=self.chk_pictures.isChecked())
         self.worker.progress.connect(self.on_progress)
         self.worker.page_done.connect(self.on_page_done)
         self.worker.file_done.connect(self.on_file_done)
@@ -614,7 +634,8 @@ class ImageBatchWindow(QWidget):
         """Draws the translation on a page with the look of the overlay (the user's opacity, text colour and padding)."""
         config = config_manager.load_config()
         style = self.combo_style.currentData()
-        document = self.combo_mode.currentData() == MODE_DOCUMENT
+        document = self.combo_mode.currentData() == MODE_DOCUMENT or any(
+            inputs.is_pdf(p) or inputs.is_text_document(p) for p in self.run_files)
 
         def render(image, results):
             return card_render.render_page(image, results, style, config["overlay_opacity"],
