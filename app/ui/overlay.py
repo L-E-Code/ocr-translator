@@ -14,6 +14,7 @@ from PyQt6.QtGui import QPainter, QColor
 from core import config_manager
 from core.logger_config import get_logger
 from ui import card_render
+from ui.screens import monitor_geometry
 from ui.card_render import PLACEHOLDER, TEXT, SHADOW_MARGIN
 
 logger = get_logger("Overlay")
@@ -107,12 +108,8 @@ class OverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
 
         # Covers exactly the chosen monitor
-        self.setGeometry(
-            self.monitor_region['left'],
-            self.monitor_region['top'],
-            self.monitor_region['width'],
-            self.monitor_region['height']
-        )
+        geometry, self.pixel_ratio = monitor_geometry(self.monitor_region)
+        self.setGeometry(geometry)
 
     def apply_capture_exclusion(self):
         """
@@ -161,6 +158,9 @@ class OverlayWindow(QWidget):
 
     def _build_scenes(self, items):
         """One scene per block of text (menus, buttons); a single scene for a plain dialogue."""
+        if self.pixel_ratio != 1.0:  # the boxes come in the pixels of the capture
+            items = [{**it, 'box': [[v / self.pixel_ratio for v in pt] for pt in it['box']]} if it.get('box') else it
+                     for it in items]
         return card_render.build_scenes(items, self.width(), self.height(), self.pad_x)
 
     def update_texts(self, new_texts):

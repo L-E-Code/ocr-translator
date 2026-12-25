@@ -3,6 +3,7 @@ from PyQt6.QtWidgets import QWidget, QApplication
 from PyQt6.QtCore import Qt, QRect, QRectF, QPointF
 from PyQt6.QtGui import QPainter, QColor, QPen, QFont
 from ui.i18n import tr
+from ui.screens import monitor_geometry
 
 class ScreenSelector(QWidget):
     """
@@ -30,12 +31,8 @@ class ScreenSelector(QWidget):
         self.setCursor(Qt.CursorShape.CrossCursor)
         
         # Positions itself over the chosen monitor
-        self.setGeometry(
-            self.monitor_region['left'],
-            self.monitor_region['top'],
-            self.monitor_region['width'],
-            self.monitor_region['height']
-        )
+        geometry, self.pixel_ratio = monitor_geometry(self.monitor_region)
+        self.setGeometry(geometry)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -62,6 +59,8 @@ class ScreenSelector(QWidget):
             
             # Only accepts the area if it has a reasonable minimum size (avoids accidental clicks)
             if width > 30 and height > 20:
+                # The mouse moves in the logical pixels of Qt and the capture works in physical ones
+                x1, y1, width, height = (int(round(v * self.pixel_ratio)) for v in (x1, y1, width, height))
                 self.selected_rect = {
                     'left': self.monitor_region['left'] + x1,
                     'top': self.monitor_region['top'] + y1,
@@ -126,7 +125,7 @@ class ScreenSelector(QWidget):
                 painter.drawEllipse(QPointF(cx, cy), 5, 5)
 
             # Dimensions in a label
-            label = f"{w} × {h} px"
+            label = f"{round(w * self.pixel_ratio)} × {round(h * self.pixel_ratio)} px"
             painter.setFont(QFont("Segoe UI", 10, QFont.Weight.DemiBold))
             lw = painter.fontMetrics().horizontalAdvance(label) + 18
             ly = y - 30 if y > 40 else y + h + 8

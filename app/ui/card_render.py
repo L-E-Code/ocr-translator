@@ -430,6 +430,7 @@ def draw_chip(painter, chip, bg_opacity=1.0):
 # ----------------------------------------------------------------------
 STYLE_CARD = "card"    # the overlay look, drawn over the original text
 STYLE_STRIP = "strip"  # the page untouched, with a band of translated text underneath
+STYLE_REDRAW = "redraw"  # the letters erased and the translation lettered in their place
 
 
 def _to_qimage(image_rgb):
@@ -539,6 +540,10 @@ def render_page(image_rgb, items, style=STYLE_CARD, bg_opacity=1.0, text_color=N
     qimage = _to_qimage(image_rgb)
     if style == STYLE_STRIP:
         qimage = _paint_strip(qimage, items, color, float(pad_x), document)
+    elif style == STYLE_REDRAW:
+        from ui import redraw_render
+        leftover = redraw_render.draw(qimage, image_rgb, items)  # what could not be lettered keeps a card
+        qimage = _paint_cards(qimage, leftover, bg_opacity, color, float(pad_x), document=True)
     else:
         if document and rewrite:
             from ui import page_rewrite

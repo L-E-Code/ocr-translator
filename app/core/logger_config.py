@@ -226,11 +226,6 @@ def get_logger(name="OCRTranslator"):
     return logging.getLogger(name)
 
 
-def get_current_log_path():
-    """Returns the path of the current session's log file."""
-    return _CURRENT_LOG_FILE
-
-
 def open_log_folder():
     """Opens the log folder in Windows File Explorer."""
     try:

@@ -12,6 +12,7 @@ from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QMarginsF, QPointF, QRe
 from PyQt6.QtGui import QColor, QFont, QImage, QPageSize, QPainter, QPdfWriter, QTextLayout, QTextOption
 
 from core.pdf_layout import Block
+from core.placeholders import is_placeholder
 from ui import page_rewrite
 from ui.card_render import FONT_FAMILIES
 
@@ -294,7 +295,7 @@ def picture_blocks(image, results, scale):
     blocks = []
     for item in results:
         text = (item.get("translation") or "").strip()
-        if not text or text == "[Translating...]" or item.get("is_name"):
+        if not text or is_placeholder(text) or item.get("is_name"):
             continue
         rect = page_rewrite.block_rect(item, w, h)
         if rect is None:

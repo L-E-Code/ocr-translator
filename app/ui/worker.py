@@ -5,6 +5,7 @@ import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 from core.capture import bgra_to_rgb, capture_screen_raw, resolve_region
 from core.logger_config import get_logger
+from core.placeholders import is_placeholder
 
 logger = get_logger("WorkerThread")
 
@@ -24,6 +25,8 @@ CYCLE_PAUSE = 0.03
 FAILURE_ALERT = 3
 # Wait after a failed cycle, so a persistent error does not spin the CPU
 FAILURE_PAUSE = 0.5
+# Seconds until a line that no service could translate is tried again, if it is still on the screen
+RETRY_FAILED = 10.0
 
 
 class _RegionState:
@@ -34,6 +37,8 @@ class _RegionState:
         self.prev_thumb = None
         self.last_processed_thumb = None  # thumbnail of the last frame that went through OCR
         self.deferred_last_cycle = False
+        self.read_again = False  # the last frame was not finished (deferred or failed): an equal one is read too
+        self.retry_at = None  # when to translate again a line that no service translated
         self.missing_logged = False
 
 
@@ -155,7 +160,10 @@ class WorkerThread(QThread):
 
     def _process_region(self, sct, state, is_reload):
         """One cycle of a region. Returns True if OCR ran, False if there was nothing new."""
+        if state.retry_at is not None and time.time() >= state.retry_at:
+            is_reload = True
         if is_reload:
+            state.retry_at = None
             state.prev_thumb = None
             state.last_processed_thumb = None
 
@@ -180,7 +188,7 @@ class WorkerThread(QThread):
             if state.prev_thumb is not None:
                 diff = self._thumb_diff(thumb, state.prev_thumb)
                 # Practically identical screen
-                if diff < CHANGE_DIFF:
+                if diff < CHANGE_DIFF and not state.read_again:
                     return False
                 is_scene_change = diff >= SCENE_CHANGE_DIFF
             else:
@@ -200,12 +208,17 @@ class WorkerThread(QThread):
             if self._thumb_diff(thumb, state.last_processed_thumb) < CHANGE_DIFF:
                 return False
         state.last_processed_thumb = thumb
+        state.read_again = False
 
         # 3. The panel updates as soon as OCR captures the sentence
         def tagged(items):
             for item in items:
                 item['region'] = state.label
             return items
+
+        def plan_retry(items):
+            failed = any(is_placeholder(item.get('translation')) for item in items or [])
+            state.retry_at = time.time() + RETRY_FAILED if failed else None
 
         def on_intermediate(prelim):
             if self.running and prelim:
@@ -215,6 +228,7 @@ class WorkerThread(QThread):
             # Comes from a translation thread once the API answers; meanwhile this loop keeps reading the screen
             if not self.running:
                 return
+            plan_retry(results)
             if results:
                 self.update_signal.emit(tagged(results))
             if info:
@@ -237,13 +251,19 @@ class WorkerThread(QThread):
             logger.error(f"Error while reading/translating the screen: {ocr_err}", exc_info=True)
             self._report("ocr", ocr_err)
             state.last_processed_thumb = None  # the same frame is tried again
+            state.read_again = True
             time.sleep(FAILURE_PAUSE)
             return False
         self._report("ocr")
 
         # 5. Final result (None: deferred, or the translation arrives later through on_translated)
+        if results is None and state.deferred_last_cycle:
+            state.last_processed_thumb = None
+            state.read_again = True
         if results is not None:
             state.deferred_last_cycle = False
+            if state.retry_at is None or not any(is_placeholder(item.get('translation')) for item in results):
+                plan_retry(results)  # (a failed line read again keeps the time already set)
             if results:
                 self.update_signal.emit(tagged(results))
             else:

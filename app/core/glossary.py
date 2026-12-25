@@ -1,7 +1,9 @@
 import os
 import json
+import shutil
 import hashlib
 from core.logger_config import get_logger
+from core.outputs import unique_path
 from core.paths import root_path
 
 logger = get_logger("Glossary")
@@ -38,7 +40,7 @@ class Glossary:
             return
         self._mtime = mtime
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
+            with open(self.path, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             if not isinstance(data, dict):
                 raise ValueError("the content is not a JSON object")
@@ -118,7 +120,7 @@ def read_terms(path, source, target):
     """
     pair = f"{source}-{target}"
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
     except FileNotFoundError:
         return []
@@ -138,11 +140,16 @@ def write_terms(path, source, target, rows):
     """
     pair = f"{source}-{target}"
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
         if not isinstance(data, dict):
-            data = {}
-    except (FileNotFoundError, ValueError):
+            raise ValueError("the content is not a JSON object")
+    except FileNotFoundError:
+        data = {}
+    except ValueError:  # a typo in a file edited by hand: its terms are still in there, so a copy is kept
+        backup = unique_path(path + ".corrupt")
+        shutil.copyfile(path, backup)
+        logger.warning(f"Unreadable glossary preserved at {backup}")
         data = {}
 
     kept = {k: v for k, v in data.items() if not isinstance(v, str) and k != pair}  # other pairs' sections

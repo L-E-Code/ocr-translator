@@ -1,7 +1,9 @@
 import os
 import json
+import math
 import copy
 import tempfile
+import time
 from core.languages import LANGUAGES as SUPPORTED_LANGUAGES
 from core.logger_config import get_logger
 from core.paths import root_path
@@ -48,10 +50,11 @@ DEFAULT_CONFIG = {
     "batch_always_ocr": False,  # "Translate files": reads PDFs with OCR even when they have a text layer
     "batch_pdf_dpi": 150,  # "Translate files": rendering quality of PDF pages (100, 150 or 300 dpi)
     "batch_also_png": False,  # "Translate files": also a PNG per page next to a translated PDF or CBZ
+    "batch_read_drawn_text": False,  # redraw style: also send each page to a vision model on Groq, which reads drawn text
     "batch_translate_pictures": False,  # "Translate files": also the text inside the pictures of PDF and Word files
     "batch_use_region": False,  # "Translate files": reads only the dialogue area chosen below
     "batch_region": None,  # [x, y, width, height] as fractions of the page, or None
-    "batch_image_style": "card",  # 'card' (the overlay look over the text) or 'strip' (the page untouched, band below)
+    "batch_image_style": "redraw",  # 'redraw' (lettered over the original), 'card' (the overlay look) or 'strip' (band below)
     "ui_language": "en",  # interface language: 'en' or 'pt' (applied on the next start)
     "theme": "system",  # 'system', 'dark' or 'light' (applied on the next start)
     "hotkeys": {  # global hotkeys (work while the game is in the foreground)
@@ -90,7 +93,7 @@ def _int_range(low, high):
             return _INVALID
         try:
             n = int(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):  # OverflowError: Infinity
             return _INVALID
         return min(high, max(low, n))
     return check
@@ -120,14 +123,15 @@ def _roi(v):
     out = {}
     for key in ("left", "top", "width", "height"):
         val = v.get(key)
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
             return _INVALID
         out[key] = int(val)
     if out["width"] <= 0 or out["height"] <= 0:
         return _INVALID
     for key, fallback in (("offset_x", "left"), ("offset_y", "top")):
         val = v.get(key, out[fallback])
-        out[key] = int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else out[fallback]
+        usable = isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+        out[key] = int(val) if usable else out[fallback]
     if isinstance(v.get("label"), str) and v["label"].strip():
         out["label"] = v["label"].strip()[:30]
     rel, title = v.get("rel"), v.get("window_title")
@@ -252,12 +256,13 @@ _VALIDATORS = {
     "batch_export_csv": _boolean,
     "batch_share_context": _boolean,
     "batch_export_images": _boolean,
-    "batch_image_style": _choice({"card", "strip"}),
+    "batch_image_style": _choice({"redraw", "card", "strip"}),
     "batch_last_dir": _optional_text(500),
     "batch_always_ocr": _boolean,
     "batch_pdf_dpi": _choice({100, 150, 300}),
     "batch_also_png": _boolean,
     "batch_translate_pictures": _boolean,
+    "batch_read_drawn_text": _boolean,
     "batch_use_region": _boolean,
     "batch_region": _fraction_region,
 }
@@ -339,21 +344,40 @@ def _write_atomic(data):
             pass
         raise
 
-def load_config():
-    """Loads the saved settings (migrated and validated) or returns the defaults."""
-    data = {}
-    if os.path.exists(CONFIG_FILE):
+def _read_file():
+    """
+    The settings in the file ({} if there is none, or if it is damaged: a copy is kept). Raises OSError when the file
+    is there but cannot be opened (an antivirus or a backup program holds it): that says nothing about its content.
+    """
+    for attempt in range(3):
         try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            with open(CONFIG_FILE, "r", encoding="utf-8-sig") as f:
                 loaded = json.load(f)
-            if isinstance(loaded, dict):
-                data = _migrate(loaded)
-            else:
+            if not isinstance(loaded, dict):
                 raise ValueError("the content is not a JSON object")
+            return _migrate(loaded)
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            if attempt == 2:
+                raise
+            time.sleep(0.05)
         except Exception as e:
             logger.error(f"Error reading {CONFIG_FILE}: {e}")
             _backup_corrupt_file()
-            data = {}
+            return {}
+
+
+def load_config():
+    """Loads the saved settings (migrated and validated) or returns the defaults."""
+    try:
+        data = _read_file()
+    except OSError as e:
+        logger.error(f"Could not open {CONFIG_FILE}: {e}")
+        data = {}
+    return _validated(data)
+
+def _validated(data):
     config, fixed = validate_config(data)
     if fixed:
         logger.warning(f"Invalid values fixed in the configuration: {', '.join(fixed)}")
@@ -362,7 +386,7 @@ def load_config():
 def save_config(config_dict):
     """Merges the changes into the saved settings, validates and writes atomically."""
     try:
-        current = load_config()
+        current = _validated(_read_file())  # a file that cannot be read is not overwritten with the defaults
         current.update(config_dict)
         current["config_version"] = CONFIG_VERSION
         current, _ = validate_config(current)

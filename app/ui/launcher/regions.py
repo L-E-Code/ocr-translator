@@ -210,8 +210,10 @@ class RegionsMixin:
         label = label.strip()[:30]
         if not ok or not label:
             return
+        base, n = label, 2
         while label in taken:
-            label = (label + " 2")[:30]
+            label = f"{base[:27]} {n}"  # (the number always fits in the 30 characters)
+            n += 1
         roi["label"] = label
         self.extra_regions.append(roi)
         if self.chk_track.isChecked():

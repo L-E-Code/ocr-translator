@@ -12,15 +12,21 @@ _TABLE_RULE = re.compile(r"^\s*\|?[\s:|-]+\|[\s:|-]*$")
 _HAS_LETTERS = re.compile(r"[^\W\d_]")
 
 
-def read_text(path):
-    """(text, encoding to write with). UTF-8 and UTF-16 by their marks, then the common East Asian and Western ones."""
+# The old encoding of each language. The bytes of one are often valid in another (Korean opens as Chinese, for
+# example), so the source language decides which one is tried first
+_LEGACY = {"ja": "cp932", "zh-cn": "gb18030", "zh-tw": "big5", "ko": "cp949", "en": "cp1252", "pt": "cp1252", "es": "cp1252"}
+
+
+def read_text(path, source_lang=None):
+    """(text, encoding to write with). UTF-8 and UTF-16 by their marks, then the old encodings, the source language's first."""
     with open(path, "rb") as f:
         data = f.read()
     if data.startswith(b"\xef\xbb\xbf"):
         return data.decode("utf-8-sig"), "utf-8-sig"
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return data.decode("utf-16"), "utf-16"
-    for encoding in ("utf-8", "cp932", "gb18030", "cp949"):
+    own = [_LEGACY[source_lang]] if source_lang in _LEGACY else []
+    for encoding in ["utf-8", *own, "cp932", "gb18030", "cp949"]:
         try:
             return data.decode(encoding), "utf-8"
         except UnicodeDecodeError:
@@ -42,8 +48,8 @@ class TextFile:
     `rows` is the output file line by line, each a list of [prefix, text or None, suffix] pieces (a table row has one
     piece per cell); `segments` are the pieces with text to translate.
     """
-    def __init__(self, path):
-        text, self.encoding = read_text(path)
+    def __init__(self, path, source_lang=None):
+        text, self.encoding = read_text(path, source_lang)
         self.newline = "\r\n" if "\r\n" in text else "\n"
         self.markdown = path.lower().endswith(".md")
         self.rows = []

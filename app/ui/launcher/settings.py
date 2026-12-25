@@ -299,6 +299,8 @@ class SettingsMixin:
             self.btn_toggle_start.setEnabled(False)
             self.progress_bar.setVisible(True)
             self.set_status(tr("Loading AI engines…"), "loading")
+        elif self.batch_window is not None and self.batch_window.busy:
+            self.btn_toggle_start.setEnabled(False)  # the batch is using the engine
 
         if self.tray:
             self.tray.hide()

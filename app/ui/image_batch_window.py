@@ -12,9 +12,9 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QSize, pyqtSignal
 from PyQt6.QtGui import QKeySequence, QShortcut
 
-from core import batch, config_manager, inputs
+from core import batch, config_manager, inputs, drawn_text
 from core.logger_config import get_logger
-from core.reading_modes import MODE_DIALOGUE, MODE_DOCUMENT
+from core.reading_modes import MODE_DIALOGUE, MODE_DOCUMENT, MODE_REDRAW
 from ui import card_render
 from ui.batch_preview import PreviewDialog
 from ui.batch_worker import BatchWorker
@@ -48,6 +48,7 @@ class ImageBatchWindow(QWidget):
         self.engine_provider = engine_provider
         self.worker = None
         self.busy = False
+        self.cancel_loading = False  # Cancel was pressed while the engines were still loading
         self.out_dir = None
         self.region = None  # [x, y, width, height] as fractions of the page
         self.expected = {}  # path -> pages that will be read, for the progress bar
@@ -201,12 +202,19 @@ class ImageBatchWindow(QWidget):
         self.lbl_style = QLabel(tr("Style"))
         self.lbl_style.setObjectName("muted")
         self.combo_style = QComboBox()
+        self.combo_style.addItem(tr("Redraw over the original text"), card_render.STYLE_REDRAW)
         self.combo_style.addItem(tr("In place (real text in documents, drawn over images)"), card_render.STYLE_CARD)
         self.combo_style.addItem(tr("Text strip below the image"), card_render.STYLE_STRIP)
         self.combo_style.currentIndexChanged.connect(self.save_settings)
         style_row.addWidget(self.lbl_style)
         style_row.addWidget(self.combo_style, 1)
         output.body.addLayout(style_row)
+        self.chk_drawn_text = QCheckBox(tr("Also translate drawn or stylized text (sends the image to Groq)"))
+        self.chk_drawn_text.setToolTip(tr("A vision model on Groq finds the hand-drawn text the OCR cannot read. Needs a Groq key; "
+                                   "on the free plan expect about one page a minute."))
+        self.chk_drawn_text.toggled.connect(self.save_settings)
+        output.body.addWidget(self.chk_drawn_text)
+        self.combo_style.currentIndexChanged.connect(self.refresh_drawn_text)
         self.chk_txt = QCheckBox(tr("Text file (translations.txt)"))
         self.chk_csv = QCheckBox(tr("Spreadsheet (translations.csv)"))
         self.chk_share = QCheckBox(tr("Use the previous lines as context (files in name order)"))
@@ -276,10 +284,16 @@ class ImageBatchWindow(QWidget):
         self.refresh_options()
         self.chk_images.toggled.connect(self.combo_style.setEnabled)
         self.chk_images.toggled.connect(self.lbl_style.setEnabled)
+        self.chk_images.toggled.connect(self.refresh_drawn_text)
+        self.refresh_drawn_text()
 
     # ------------------------------------------------------------------
     # Settings
     # ------------------------------------------------------------------
+    def refresh_drawn_text(self, *_):
+        """The drawn text only makes sense where the text is lettered over the page."""
+        self.chk_drawn_text.setEnabled(self.chk_images.isChecked() and self.combo_style.currentData() == card_render.STYLE_REDRAW)
+
     def load_settings(self):
         config = config_manager.load_config()
         self.chk_images.setChecked(config["batch_export_images"])
@@ -290,6 +304,7 @@ class ImageBatchWindow(QWidget):
         self.chk_png.setChecked(config["batch_also_png"])
         self.chk_ocr.setChecked(config["batch_always_ocr"])
         self.chk_pictures.setChecked(config["batch_translate_pictures"])
+        self.chk_drawn_text.setChecked(config["batch_read_drawn_text"])
         self.region = config["batch_region"]
         self.chk_region.blockSignals(True)
         self.chk_region.setChecked(config["batch_use_region"] and self.region is not None)
@@ -309,6 +324,7 @@ class ImageBatchWindow(QWidget):
             "batch_also_png": self.chk_png.isChecked(),
             "batch_always_ocr": self.chk_ocr.isChecked(),
             "batch_translate_pictures": self.chk_pictures.isChecked(),
+            "batch_read_drawn_text": self.chk_drawn_text.isChecked(),
             "batch_use_region": self.chk_region.isChecked(),
             "batch_region": self.region,
             "batch_export_images": self.chk_images.isChecked(),
@@ -542,7 +558,9 @@ class ImageBatchWindow(QWidget):
         if not busy:
             self.combo_style.setEnabled(self.chk_images.isChecked())
             self.lbl_style.setEnabled(self.chk_images.isChecked())
+            self.refresh_drawn_text()
         else:
+            self.chk_drawn_text.setEnabled(False)
             self.combo_style.setEnabled(False)
             self.lbl_style.setEnabled(False)
         self.btn_cancel.setEnabled(busy)
@@ -603,6 +621,7 @@ class ImageBatchWindow(QWidget):
             self.out_dir_used = self.resolve_out_dir(files)
         self.lbl_status.setText(tr("Loading AI engines…"))
         self.btn_retry.setEnabled(False)
+        self.cancel_loading = False
         self.set_busy(True)
         self.engine_provider(self.on_engine_ready, self.on_engine_error)
 
@@ -613,9 +632,18 @@ class ImageBatchWindow(QWidget):
 
     def on_engine_ready(self, engine):
         files = self.run_files
+        if self.cancel_loading:
+            for path in files:
+                self.status[path] = batch.CANCELLED
+                self.set_row_status(path, batch.CANCELLED)
+            self.progress.setVisible(False)
+            self.lbl_status.setText(tr("Cancelled before the end."))
+            self.set_busy(False)
+            return
         render = self.make_renderer() if self.chk_images.isChecked() else None
         # With the "in place" style a PDF becomes a new PDF with real text; the strip style keeps pictures of the pages
-        real_text = render is not None and self.combo_style.currentData() == card_render.STYLE_CARD
+        real_text = render is not None and self.combo_style.currentData() != card_render.STYLE_STRIP
+        redraw = render is not None and self.combo_style.currentData() == card_render.STYLE_REDRAW
         region = tuple(self.region) if self.chk_region.isChecked() and self.region else None
         self.worker = BatchWorker(engine, files, region=region, share_context=self.chk_share.isChecked(), render=render,
                                   out_dir=self.out_dir_used, target_lang=getattr(engine, "target_lang", ""),
@@ -623,12 +651,33 @@ class ImageBatchWindow(QWidget):
                                   pages=self.edit_pages.text().strip() or None, also_png=self.chk_png.isChecked(),
                                   mode=self.combo_mode.currentData(), always_ocr=self.chk_ocr.isChecked(),
                                   overlay_factory=PdfOverlay if real_text else None,
-                                  translate_pictures=self.chk_pictures.isChecked())
+                                  translate_pictures=self.chk_pictures.isChecked(),
+                                  picture_mode=MODE_REDRAW if redraw else None,
+                                  page_extras=self.make_drawn_text_reader(engine) if redraw and self.chk_drawn_text.isChecked() else None)
         self.worker.progress.connect(self.on_progress)
         self.worker.page_done.connect(self.on_page_done)
         self.worker.file_done.connect(self.on_file_done)
         self.worker.finished_signal.connect(self.on_finished)
         self.worker.start()
+
+    def make_drawn_text_reader(self, engine):
+        """Adds to a page's results the text only the vision model reads; None without a Groq key."""
+        translator = getattr(engine, "translator", None)
+        clients = [slot.client for slot in getattr(translator, "_slots", [])]
+        if not clients:
+            return None
+
+        def pause(seconds):
+            """The wait for the limit of the service to reset, which Cancel and closing the program cut short."""
+            end = time.monotonic() + seconds
+            while time.monotonic() < end and self.worker is not None and not self.worker.cancelled:
+                time.sleep(0.1)
+
+        def read(image, results):
+            boxes = getattr(getattr(engine, "engine", None), "last_boxes", None) or []
+            return drawn_text.add_unread_text(image, results, boxes, clients, translator.source, translator.target,
+                                              sleep=pause)
+        return read
 
     def make_renderer(self):
         """Draws the translation on a page with the look of the overlay (the user's opacity, text colour and padding)."""
@@ -647,6 +696,10 @@ class ImageBatchWindow(QWidget):
             self.worker.cancel()
             self.btn_cancel.setEnabled(False)
             self.lbl_status.setText(tr("Cancelling after the current page…"))
+        elif self.busy:
+            self.cancel_loading = True
+            self.btn_cancel.setEnabled(False)
+            self.lbl_status.setText(tr("Cancelling once the AI engines finish loading…"))
 
     def count_pages(self, files, pages):
         """Pages each file will give (a file that cannot be opened counts as one; it fails later with its reason)."""

@@ -19,7 +19,6 @@ class GlossaryEditor(QDialog):
         super().__init__(parent)
         self.path = glossary_path(filename)
         self.source, self.target = source, target
-        self._saved = False
 
         self.setWindowTitle(tr("Glossary"))
         self.resize(560, 480)

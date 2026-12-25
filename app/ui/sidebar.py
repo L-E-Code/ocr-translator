@@ -1,6 +1,6 @@
 from difflib import SequenceMatcher
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 
 from ui import ui_theme
 from ui.ui_theme import DialogueCard, StatusPill, icon, icon_button, PLACEHOLDER
@@ -19,6 +19,7 @@ class SidebarWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.is_paused = False
+        self._reloading = False  # a reload was asked for: its result shows even while paused
 
         # History in a separate window
         self.history_window = HistoryWindow()
@@ -154,8 +155,21 @@ class SidebarWindow(QWidget):
 
     def trigger_reload(self):
         """Asks the worker to re-read the screen immediately and translate again."""
-        self._set_status("Reading the screen…", "busy")
+        self.expect_reload()
         self.reload_requested.emit()
+
+    def expect_reload(self):
+        """A re-read was requested, here or from outside: its result is shown even with the reading paused."""
+        self._reloading = True
+        self._set_status("Reading the screen…", "busy")
+        QTimer.singleShot(1200, self._reload_status_done)
+
+    def _reload_status_done(self):
+        if self._status_key[0] == "Reading the screen…":  # nothing new came (no text on the screen, for example)
+            self._show_reading_state()
+
+    def _show_reading_state(self):
+        self._set_status(*(("Paused", "paused") if self.is_paused else ("Monitoring", "running")))
 
     def toggle_history(self):
         """Opens the history window or brings it to the front."""
@@ -172,11 +186,11 @@ class SidebarWindow(QWidget):
     def set_paused(self, paused):
         """Updates the pause state and visuals without notifying the launcher (also used by whoever paused from outside)."""
         self.is_paused = paused
+        self._reloading = False
+        self._show_reading_state()
         if self.is_paused:
-            self._set_status("Paused", "paused")
             self.btn_pause.setIcon(icon("play", ui_theme.MUTED, 18))
         else:
-            self._set_status("Monitoring", "running")
             self.btn_pause.setIcon(icon("pause", ui_theme.MUTED, 18))
         self._update_pause_tooltip()
 
@@ -238,7 +252,7 @@ class SidebarWindow(QWidget):
         1. Updates the region's card showing only its current line.
         2. Records and updates the matching line in the History.
         """
-        if self.is_paused or not new_texts:
+        if (self.is_paused and not self._reloading) or not new_texts:
             return
 
         region = new_texts[0].get('region')
@@ -264,8 +278,11 @@ class SidebarWindow(QWidget):
 
         is_preliminary = PLACEHOLDER in combined_trans
 
-        self._set_status("Translating…" if is_preliminary else "Monitoring",
-                         "loading" if is_preliminary else "running")
+        if is_preliminary:
+            self._set_status("Translating…", "loading")
+        else:
+            self._reloading = False
+            self._show_reading_state()
 
         # Updates the card in place (no recreation, avoids flicker)
         card = self.cards.get(region)

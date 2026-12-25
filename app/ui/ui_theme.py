@@ -37,7 +37,6 @@ _PALETTES = {
         screen_top="#dfe5ec", screen_bottom="#cfd7e0",
     ),
 }
-THEMES = ("system", "dark", "light")
 
 
 def _system_is_dark():
@@ -717,9 +716,6 @@ class RegionPreview(QWidget):
         self._mon_w, self._mon_h = max(1, width), max(1, height)
         self.update()
 
-    def set_region(self, rel, label=""):
-        self.set_regions([(rel, label)] if rel else [])
-
     def set_regions(self, regions):
         self._regions = list(regions)
         self.update()
@@ -871,7 +867,10 @@ class DialogueCard(QFrame):
         header.addWidget(self.btn_copy)
         root.addLayout(header)
 
+        # Plain text: a "<Save>" on the screen is not an HTML tag to hide
+        self.lbl_speaker.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_trans = QLabel()
+        self.lbl_trans.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_trans.setObjectName("translation")
         self.lbl_trans.setWordWrap(True)
         self.lbl_trans.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)

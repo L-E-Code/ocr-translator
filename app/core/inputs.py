@@ -23,7 +23,6 @@ CBZ_EXTENSIONS = (".cbz",)
 TEXT_DOCUMENT_EXTENSIONS = (".docx", ".txt", ".md")
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS + FRAME_EXTENSIONS + PDF_EXTENSIONS + CBZ_EXTENSIONS + TEXT_DOCUMENT_EXTENSIONS
 
-PDF_DPIS = (100, 150, 300)
 DEFAULT_PDF_DPI = 150
 PDF_MAX_SIDE = 2500  # longest side of a rendered page in pixels: bounds the OCR time of large formats
 MAX_ARCHIVE_IMAGE_BYTES = 100 * 1024 * 1024  # a member of a CBZ larger than this is refused
@@ -53,7 +52,12 @@ def is_text_document(path):
 def natural_key(path):
     """Sort key that orders 'shot2.png' before 'shot10.png' (story order for numbered screenshots)."""
     name = os.path.basename(path).lower()
-    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name)]
+    return [int(part) if part.isdecimal() else part for part in re.split(r"(\d+)", name)]
+
+
+def archive_key(name):
+    """`natural_key` of every folder on the way: the chapters of an archive follow each other instead of mixing."""
+    return [natural_key(part) for part in name.replace("\\", "/").split("/")]
 
 
 def list_folder(folder):
@@ -141,7 +145,7 @@ def _archive_images(zf):
     names = [i for i in zf.infolist()
              if not i.is_dir() and _ext(i.filename) in IMAGE_EXTENSIONS
              and not i.filename.startswith("__MACOSX") and not os.path.basename(i.filename).startswith(".")]
-    return sorted(names, key=lambda i: natural_key(i.filename))
+    return sorted(names, key=lambda i: archive_key(i.filename))
 
 
 def count_pages(path, pages=None):

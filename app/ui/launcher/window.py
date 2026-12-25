@@ -70,6 +70,7 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
         self.device_label = ""
 
         self.is_running = False
+        self.is_starting = False  # the engine is loading: the languages and the engine must not change meanwhile
         self.is_paused = False
         self.update_check = None
         self.update_release = None  # newer release found on GitHub, if any
@@ -244,7 +245,7 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
     def show_page(self, index):
         """Switches page. The files page needs the engine, which the live translation is using while it runs."""
         if index == PAGE_FILES:
-            if self.is_running:
+            if self.is_running or self.is_starting:
                 QMessageBox.information(self, tr("Translate files"), tr("Stop the live translation before translating files."))
                 self._mark_nav(self.pages.currentIndex())
                 return
@@ -433,6 +434,7 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
             return
 
         self.save_current_settings()
+        self.is_starting = True
         self.set_inputs_enabled(False)
         self.btn_toggle_start.setEnabled(False)
 
@@ -454,6 +456,7 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
             self.init_worker.start()
 
     def on_engine_ready(self, engine):
+        self.is_starting = False
         self.ocr_engine = engine
         source_lang, target_lang = self.selected_langs()
         self.current_engine_langs = (source_lang, target_lang, self.combo_device.currentData())
@@ -518,6 +521,7 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
             self.hide() if self.tray else self.showMinimized()
 
     def on_engine_error(self, err_msg):
+        self.is_starting = False
         logger.error(f"Error reported while loading the AI engine: {err_msg}")
         self.progress_bar.setVisible(False)
         self.set_inputs_enabled(True)
@@ -590,12 +594,17 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
     def force_reload(self):
         if self.worker and self.is_running:
             logger.info("Screen re-read and retranslation requested manually.")
+            if isinstance(self.ui_window, SidebarWindow):
+                self.ui_window.expect_reload()
             self.worker.request_reload()
             self.set_status(tr("Reading the screen…"), "busy")
-            QTimer.singleShot(
-                1200,
-                lambda: self.set_status(self.running_text(), "running") if self.is_running and not self.is_paused else None
-            )
+            QTimer.singleShot(1200, self._reload_status_done)
+
+    def _reload_status_done(self):
+        if self.is_running and self.is_paused:
+            self.set_status(tr("Capture paused"), "paused")
+        elif self.is_running:
+            self.set_status(self.running_text(), "running")
 
     def open_history(self):
         logger.info("Opening the history window...")
@@ -611,9 +620,6 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
     # ------------------------------------------------------------------
     # Translate files (batch)
     # ------------------------------------------------------------------
-    def open_batch_window(self):
-        self.show_page(PAGE_FILES)
-
     def on_batch_busy_changed(self, busy):
         """The live translation and the batch share one engine, so only one of them runs at a time."""
         self.btn_toggle_start.setEnabled(not busy)

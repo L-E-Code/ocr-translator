@@ -332,6 +332,7 @@ _PT = {
     "Add at least one file.": "Adicione pelo menos um arquivo.",
     "Choose at least one thing to export.": "Escolha pelo menos uma coisa para exportar.",
     "Cancelling after the current page…": "Cancelando após a página atual…",
+    "Cancelling once the AI engines finish loading…": "Cancelando assim que os motores de IA terminarem de carregar…",
     "File {file}/{files} · page {page}/{pages} — {name}": "Arquivo {file}/{files} · página {page}/{pages} — {name}",
     "Could not save the files:\n{err}": "Não foi possível salvar os arquivos:\n{err}",
     "Finished in {seconds:.0f} s — {done} done, {partial} partial, {failed} failed.": "Concluído em {seconds:.0f} s — {done} prontos, {partial} parciais, {failed} com falha.",
@@ -345,6 +346,9 @@ _PT = {
     "Translated files (same format as the original)": "Arquivos traduzidos (mesmo formato do original)",
     "Style": "Estilo",
     "Text strip below the image": "Faixa de texto abaixo da imagem",
+    "Also translate drawn or stylized text (sends the image to Groq)": "Traduzir também texto desenhado ou estilizado (envia a imagem ao Groq)",
+    "A vision model on Groq finds the hand-drawn text the OCR cannot read. Needs a Groq key; on the free plan expect about one page a minute.": "Um modelo com visão no Groq acha o texto desenhado à mão que o OCR não lê. Precisa de uma chave do Groq; no plano gratuito, espere cerca de uma página por minuto.",
+    "Redraw over the original text": "Redesenhar sobre o texto original",
     "Area to read": "Área de leitura",
     "Only the dialogue box": "Somente a caixa de diálogo",
     "For full screenshots: reads just the area you draw, the same on every file":

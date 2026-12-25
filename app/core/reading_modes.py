@@ -7,4 +7,6 @@ MODE_DIALOGUE = "dialogue"
 # Every block of text on the page (paragraphs, headings, captions), in reading order, with no speaker: PDFs, comic pages
 MODE_DOCUMENT = "document"
 
-MODES = (MODE_DIALOGUE, MODE_DOCUMENT)
+# Pictures redrawn with the translation (posters, screenshots, diagrams, comics...): every label, sign or balloon apart, with
+# the boxes of its lines
+MODE_REDRAW = "redraw"

@@ -112,7 +112,7 @@ class _Stripper:
             raise StripError(f"{len(shows)} text operators, {expected_texts} text objects")
         number_of = {position: n for n, position in enumerate(shows)}
         xobjects = _xobjects(resources)
-        out, forms, moved = [], 0, True
+        out, forms = [], 0
         for position, (operands, operator) in enumerate(operations):
             n = number_of.get(position)
             if n is not None and (path, n) in self.remove:

@@ -21,8 +21,10 @@ from core.circuit_breaker import CircuitBreaker
 from core import secrets_store
 from core.paths import root_path
 from core.languages import language, language_code, easyocr_languages, rapidocr_language, has_script, joins_with_space
-from core.reading_modes import MODE_DIALOGUE, MODE_DOCUMENT
+from core.reading_modes import MODE_DIALOGUE, MODE_DOCUMENT, MODE_REDRAW
+from core.redraw_layout import redraw_blocks
 from core.name_memory import NameMemory
+from core.placeholders import FAILED, LOADING, is_placeholder
 from core.ssl_fallback import with_certificate_fallback, rapidocr_certificate_fallback
 
 load_dotenv(root_path(".env"))
@@ -79,10 +81,6 @@ def is_meaningful_text(text, source_lang='ja'):
 
 # A single character is kept only when read with this confidence (a lone icon is read as a character with less)
 SINGLE_CHAR_MIN_SCORE = 0.8
-
-# MangaOCR's CRAFT detector: maximum resolution and magnification (lower = faster)
-DETECT_CANVAS_SIZE = 1280
-DETECT_MAG_RATIO = 1.0
 
 # Regions with a height from this value (px) up are not upscaled
 UPSCALE_MAX_HEIGHT = 200
@@ -153,7 +151,8 @@ def clean_ocr_punctuation(text):
     text = re.sub(r'\s+[a-zA-Z]\s+', ' ', text)
     
     # 3. Fixes common greetings and farewells (e.g. いま世 / いま笹 -> いませ！)
-    text = re.sub(r'いま[世笹]', 'いませ！', text)
+    # (only where the sentence ends: いま世界は is a real phrase)
+    text = re.sub(r'いま[世笹](?=[\s。、！!？?」』]|$)', 'いませ！', text)
     
     # 4. Common grammar patterns (〜になりまして / になります)
     text = re.sub(r'こちら[暖医尼隈厄]*[なゆり]+まし[てで]', 'こちらになりまして', text)
@@ -171,10 +170,12 @@ def clean_ocr_punctuation(text):
     text = re.sub(r'！\s*[』」]+', '！ ', text)
     
     # 8. Removes corrupted tails at the end of lines (caused by ♪, ♥ or icons)
-    text = re.sub(r'[-~]?[宙空]+」?$', '」', text)
-    text = re.sub(r'[旭古一\-~]*[守恋]?[-~]?[0-9oO]?[めdD)）]+」?$', '」', text)
+    # The junk has to be there: a line may really end in 空, め (だめ, はじめ) or a closing parenthesis
+    text = re.sub(r'(?:[-~][宙空]+|[宙空]{2,})」?$', '」', text)
+    if not re.search(r'[(（]', text):
+        text = re.sub(r'[旭古一\-~]+[守恋]?[-~]?[0-9oO]?[めdD)）]+」?$', '」', text)
     text = re.sub(r'\[$', 'た。', text)
-    text = re.sub(r'V$', '」', text)
+    text = re.sub(r'(?<![A-Za-zＡ-Ｚａ-ｚ])V$', '」', text)  # (not the V of TV)
     
     # If the line started with 「 but did not close
     if '「' in text and not text.endswith('」'):
@@ -406,6 +407,17 @@ def require_torch():
             f'"japanese_reader" to "rapidocr" in config.json. ({error})'
         ) from error
 
+def detector_boxes(raw_res, scale, offset_x, offset_y):
+    """Every line the detector found, read or not, in page pixels: a vision model can be asked about the unread ones."""
+    boxes = []
+    for item in raw_res:
+        xs, ys = [p[0] for p in item[0]], [p[1] for p in item[0]]
+        boxes.append({'rect': (int(min(xs) / scale) + offset_x, int(min(ys) / scale) + offset_y,
+                               int(max(xs) / scale) + offset_x, int(max(ys) / scale) + offset_y),
+                      'text': item[1], 'score': float(item[2]) if len(item) > 2 else 0.95})
+    return boxes
+
+
 def _cpu_sequence_model(inner, device):
     """Wraps the recognizer's BiLSTM so it runs on the CPU and hands the result back to the GPU."""
     torch = require_torch()
@@ -517,6 +529,7 @@ class EasyOCREngine(BaseOCREngine):
         processed_img, scale = preprocess_for_ocr(image_np, keep_colour=self.KEEP_COLOUR)
         
         raw_res = self._read_raw(processed_img)
+        self.last_boxes = detector_boxes(raw_res, scale, offset_x, offset_y) if mode == MODE_REDRAW else []
         
         if not raw_res:
             return []
@@ -560,6 +573,11 @@ class EasyOCREngine(BaseOCREngine):
             
         if not parsed_items:
             return []
+
+        if mode == MODE_REDRAW:
+            for it in parsed_items:
+                it['vertical'] = is_vertical_box(it['w'], it['h'])
+            return redraw_blocks(parsed_items, offset_x, offset_y, sep=" " if joins_with_space(self.lang) else "")
             
         # 2. Weighted Median of the Dominant Font Height (H_ref)
         h_ref = calculate_dominant_font_height(parsed_items)
@@ -1329,13 +1347,16 @@ class JapaneseEngine(BaseOCREngine):
         pil_img = Image.fromarray(image_np)
         
         gray, raw_res = self._detect(image_np)
+        # Every line the detector found, read or not: a redrawn picture may ask a vision model about the unread ones
+        self.last_boxes = detector_boxes(raw_res, 1.0, offset_x, offset_y) if mode == MODE_REDRAW else []
         
         if not raw_res:
             return []
             
         # Phase 1: filters the detected boxes and prepares the crops
         pending = []
-        full_screen = img_w >= FULL_SCREEN_MIN_SIZE[0] and img_h >= FULL_SCREEN_MIN_SIZE[1]
+        # (a picture to redraw may be large but is not read as a menu screen)
+        full_screen = mode != MODE_REDRAW and img_w >= FULL_SCREEN_MIN_SIZE[0] and img_h >= FULL_SCREEN_MIN_SIZE[1]
         
         for item in raw_res:
             box, easy_txt, score = item[0], item[1].strip(), item[2] if len(item) > 2 else 0.95
@@ -1360,7 +1381,7 @@ class JapaneseEngine(BaseOCREngine):
             # 1. Name/Title or Speaker identification (label anchored to the top-left corner)
             vertical = is_vertical_text(pil_img.crop((x1, y1, x2, y2)))
             # A page of a document has no speaker: nothing is taken for a name
-            is_in_name_pos = (mode != MODE_DOCUMENT) and (not full_screen) and (not vertical) and (x1 <= 0.15 * img_w) and (y1 <= 0.30 * img_h) and (h >= 22) and ((w / max(1, h)) <= 5.0)
+            is_in_name_pos = (mode == MODE_DIALOGUE) and (not full_screen) and (not vertical) and (x1 <= 0.15 * img_w) and (y1 <= 0.30 * img_h) and (h >= 22) and ((w / max(1, h)) <= 5.0)
 
             
             # 2. Ultra-fast pre-filter for English subtitles (0.00ms) BEFORE running MangaOCR:
@@ -1453,6 +1474,9 @@ class JapaneseEngine(BaseOCREngine):
                     'vertical': p['vertical']
                 })
                 
+        if mode == MODE_REDRAW:
+            return redraw_blocks(dialogue_items, offset_x, offset_y, right_to_left=True)
+
         results = []
         if name_candidates:
             # Selects the most confident / leftmost name
@@ -2225,7 +2249,7 @@ class TranslationEngine:
             if res:
                 return res, info('Google')
 
-        return "[Translating...]", info('failed')
+        return FAILED, info('failed')
 
 class OCRTranslator:
     """
@@ -2321,7 +2345,7 @@ class OCRTranslator:
 
     def _remember_line(self, region_key, speaker, original, translated):
         """Stores the translated line; the continuation of the same line (typewriter effect) replaces the previous one."""
-        if self.context_lines <= 0 or not original or not translated or translated.startswith("["):
+        if self.context_lines <= 0 or not original or not translated or is_placeholder(translated):
             return
         lines = self._context.setdefault(region_key, deque(maxlen=self.context_lines + 2))
         entry = (speaker, original, translated)
@@ -2436,24 +2460,26 @@ class OCRTranslator:
             else:
                 if not is_meaningful_text(cleaned_txt, source_lang=self.source_lang):
                     continue
-            valid_items.append((box, cleaned_txt, score, is_name))
+            layout = item[4] if len(item) > 4 else None
+            valid_items.append((box, cleaned_txt, score, is_name, layout))
 
         if not valid_items:
+            self._new_generation(st, [])  # the previous line is gone: the scene lock must not bring it back
             return []
 
         t_translate_start = time.time()
 
-        dialogue_text = " ".join(txt for _, txt, _, is_name in valid_items if not is_name)
-        speaker = next((txt for _, txt, _, is_name in valid_items if is_name), "")
+        dialogue_text = " ".join(txt for _, txt, _, is_name, _ in valid_items if not is_name)
+        speaker = next((txt for _, txt, _, is_name, _ in valid_items if is_name), "")
         # A document has no speakers, but the end of the previous page is context for the next one
         with self._lock:
-            context = self._build_context(region_key, dialogue_text, speaker, drop_continuation=(mode != MODE_DOCUMENT))
+            context = self._build_context(region_key, dialogue_text, speaker, drop_continuation=(mode == MODE_DIALOGUE))
         context_tag = self._context_tag(context)
 
         # 2. Resolves what is already cached (memory and disk); force_reload ignores both to retranslate
         lang_pair = (self.source_lang, self.target_lang)
         entries = []
-        for box, cleaned_txt, score, is_name in valid_items:
+        for box, cleaned_txt, score, is_name, layout in valid_items:
             # The set of glossary terms goes into the key: editing the glossary invalidates the cache
             terms = self.translator.glossary.matches(cleaned_txt, name=is_name)
             fingerprint = Glossary.fingerprint(terms)
@@ -2476,13 +2502,15 @@ class OCRTranslator:
                 'kind': kind,
                 'terms': terms,
             })
+            if layout:
+                entries[-1]['layout'] = layout
 
         pending = [e for e in entries if e['translation'] is None]
 
         # 3. Immediate visual feedback: texts not yet translated show up as '[Translating with AI...]'
         preliminary = [
             {k: e[k] for k in ('original', 'box', 'confidence', 'is_name')}
-            | {'translation': e['translation'] if e['translation'] is not None else "[Translating with AI...]"}
+            | {'translation': e['translation'] if e['translation'] is not None else LOADING}
             for e in entries
         ]
         if on_intermediate and pending:
@@ -2512,12 +2540,12 @@ class OCRTranslator:
                               timing, on_translated)
             return None
 
-        outcomes = self._translate_entries(pending, context, document=(mode == MODE_DOCUMENT))
+        outcomes = self._translate_entries(pending, context, document=(mode != MODE_DIALOGUE))
         self.last_translation_info = self._store_translations(pending, outcomes)
         final_results = self._final_results(entries)
         with self._lock:
             st['results'] = final_results
-            if mode == MODE_DOCUMENT:
+            if mode != MODE_DIALOGUE:
                 self._remember_document(region_key, entries)
             else:
                 self._remember_entries(region_key, speaker, entries)
@@ -2589,14 +2617,15 @@ class OCRTranslator:
         lang_pair = (self.source_lang, self.target_lang)
         for e, (translation, _) in zip(pending, outcomes):
             e['translation'] = translation
-            if translation and not translation.startswith("["):
+            if translation and not is_placeholder(translation):
                 self.translation_cache[e['cache_key']] = translation
                 self.disk_cache.put(*lang_pair, e['kind'], e['original'], translation)
         return self._summarize_translation(outcomes)
 
     @staticmethod
     def _final_results(entries):
-        return [{k: e[k] for k in ('original', 'translation', 'box', 'confidence', 'is_name')} for e in entries]
+        return [{k: e[k] for k in ('original', 'translation', 'box', 'confidence', 'is_name', 'layout') if k in e}
+                for e in entries]
 
     def _remember_document(self, region_key, entries):
         """The last paragraphs of a page, translated: the context the next page starts from."""
@@ -2604,7 +2633,7 @@ class OCRTranslator:
             return
         lines = self._context.setdefault(region_key, deque(maxlen=self.context_lines + 2))
         for e in [e for e in entries if not e['is_name']][-self.context_lines:]:
-            if e['original'] and e['translation'] and not e['translation'].startswith("["):
+            if e['original'] and e['translation'] and not is_placeholder(e['translation']):
                 lines.append(("", e['original'], e['translation']))
 
     def _remember_entries(self, region_key, speaker, entries):

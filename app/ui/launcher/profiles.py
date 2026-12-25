@@ -173,7 +173,7 @@ class ProfilesMixin:
 
     def auto_profile_tick(self):
         """Loads the profile whose 'Game window' matches the foreground window."""
-        if self.is_running or not self.profiles or not self.chk_auto_profile.isChecked():
+        if self.is_running or self.is_starting or not self.profiles or not self.chk_auto_profile.isChecked():
             return
         title = foreground_window_title(exclude_pid=os.getpid())
         if not title or title == self._last_foreground:

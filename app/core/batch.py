@@ -10,6 +10,7 @@ import time
 from core import documents, inputs, outputs
 from core.reading_modes import MODE_DIALOGUE, MODE_DOCUMENT
 from core.outputs import unique_path
+from core.placeholders import is_placeholder
 from core.logger_config import get_logger
 
 logger = get_logger("Batch")
@@ -76,12 +77,11 @@ def rows_from_results(path, page, results, engine_name, source="ocr"):
 
 
 def is_failed_translation(text):
-    """Failed translations come back as bracketed strings, such as '[Translation unavailable]'."""
-    text = (text or "").strip()
-    return text.startswith("[")
+    """Failed translations come back as a marker, such as '[Translation unavailable]' (see core/placeholders.py)."""
+    return is_placeholder(text)
 
 
-def _page_units(engine, path, pages, pdf_dpi, use_layer, region, region_key, mode, render, writer):
+def _page_units(engine, path, pages, pdf_dpi, use_layer, region, region_key, mode, render, writer, page_extras=None):
     """The pages of an image, comic archive or PDF read as pictures (or from the PDF text layer), one unit each."""
     for page in inputs.iter_pages(path, pdf_dpi, pages, use_layer):
         def run(page=page):
@@ -91,8 +91,14 @@ def _page_units(engine, path, pages, pdf_dpi, use_layer, region, region_key, mod
                 return engine.process_text_blocks(blocks, width, region_key=region_key), "pdf-text"
             image, offset_x, offset_y = crop(page.image, region)
             extra = {} if mode == MODE_DIALOGUE else {"mode": mode}
-            return engine.process_image(image, offset_x=offset_x, offset_y=offset_y,
-                                        region_key=region_key, scene_lock=False, **extra), "ocr"
+            results = engine.process_image(image, offset_x=offset_x, offset_y=offset_y,
+                                           region_key=region_key, scene_lock=False, **extra)
+            if page_extras:  # text the OCR cannot read, looked for on the whole page (the area chosen included)
+                try:
+                    results = page_extras(page.image, results or [])
+                except Exception as e:  # an extra: what the OCR read is kept without it
+                    logger.warning(f"{page.label}: the text the OCR cannot read was left out: {e}", exc_info=True)
+            return results, "ocr"
 
         def write(results, page=page):
             writer.add(page, render(page.image, results or []))
@@ -103,7 +109,7 @@ def _page_units(engine, path, pages, pdf_dpi, use_layer, region, region_key, mod
 def run_batch(engine, files, region=None, share_context=True, on_progress=None, on_page=None, on_file=None,
               is_cancelled=None, render=None, out_dir=None, target_lang="", pdf_dpi=inputs.DEFAULT_PDF_DPI,
               pages=None, also_png=False, mode=MODE_DIALOGUE, always_ocr=False, overlay_factory=None,
-              translate_pictures=False):
+              translate_pictures=False, picture_mode=None, page_extras=None):
     """
     Translates every page of every file with `engine` (an OCRTranslator) and returns a summary:
     {'rows': [...], 'status': {path: DONE|PARTIAL|FAILED|CANCELLED}, 'errors': {path: message}, 'seconds': float,
@@ -152,19 +158,22 @@ def run_batch(engine, files, region=None, share_context=True, on_progress=None, 
         try:
             page_pages = pages if inputs.is_pdf(path) else None  # the range is a PDF option
             page_count = inputs.count_pages(path, page_pages)
+            if not page_count:
+                raise ValueError(f"There are no images in {os.path.basename(path)}")
             writing = bool(render and out_dir)
             if documents.handles(path, writing and overlay_factory is not None):
                 job = documents.open_job(path, documents.Options(
                     engine=engine, region_key=region_key, region=region, out_dir=out_dir if writing else None,
                     target_lang=target_lang, overlay_factory=overlay_factory, picture_render=render,
                     translate_pictures=translate_pictures, pdf_dpi=pdf_dpi, pages=page_pages, also_png=also_png,
-                    always_ocr=always_ocr))
+                    always_ocr=always_ocr, picture_mode=picture_mode or MODE_DOCUMENT))
                 page_count, units = job.count, job.units()
             else:
                 if writing:
                     writer = outputs.writer_for(path, out_dir, target_lang, also_png)
                 use_layer = mode == MODE_DOCUMENT and not always_ocr
-                units = _page_units(engine, path, page_pages, pdf_dpi, use_layer, region, region_key, mode, render, writer)
+                units = _page_units(engine, path, page_pages, pdf_dpi, use_layer, region, region_key, picture_mode or mode,
+                                    render, writer, page_extras)
             for page_n, unit in enumerate(units, start=1):
                 if cancelled():
                     summary["cancelled"] = stopped = True

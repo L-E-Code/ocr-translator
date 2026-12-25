@@ -17,11 +17,11 @@ from PIL import Image
 
 from core import inputs, outputs
 from core.logger_config import get_logger
+from core.placeholders import is_placeholder
 from core.reading_modes import MODE_DOCUMENT
 
 logger = get_logger("Documents")
 
-FAILED_TEXT = "[Translating...]"  # what the translator returns when no service answered
 SEGMENTS_PER_UNIT = 24  # paragraphs of a Word or text file translated in one go (progress and cancel between them)
 SCANNED_BELOW = 0.2  # a PDF with real text on fewer of its pages than this is a scan, and its pictures are its text
 
@@ -36,6 +36,7 @@ class Options:
     overlay_factory: object = None  # () -> the object that writes the translated text of a PDF (ui/pdf_overlay.py)
     picture_render: object = None  # (image, results) -> image with the translation drawn on it
     translate_pictures: bool = False
+    picture_mode: str = MODE_DOCUMENT  # how the text inside pictures is grouped: what `picture_render` expects
     pdf_dpi: int = inputs.DEFAULT_PDF_DPI
     pages: str = None
     also_png: bool = False
@@ -72,7 +73,7 @@ def _result(original, translation):
 
 
 def _good(translation):
-    return bool(translation) and translation != FAILED_TEXT
+    return bool(translation) and not is_placeholder(translation)
 
 
 def translate_picture(options, image):
@@ -81,7 +82,7 @@ def translate_picture(options, image):
     translated, results).
     """
     results = options.engine.process_image(image, region_key=f"{options.region_key}:pictures", scene_lock=False,
-                                           mode=MODE_DOCUMENT) or []
+                                           mode=options.picture_mode) or []
     good = [r for r in results if _good(r.get("translation"))]
     if not good or options.picture_render is None:
         return None, results
@@ -117,7 +118,7 @@ class TextJob(_Job):
             self.doc = DocxFile(path)
         else:
             from core.text_file import TextFile
-            self.doc = TextFile(path)
+            self.doc = TextFile(path, getattr(options.engine, "source_lang", None))
         self.groups = math.ceil(len(self.doc.segments) / SEGMENTS_PER_UNIT)
         self.picture_names = list(getattr(self.doc, "pictures", [])) if options.translate_pictures else []
         self.count = max(1, self.groups + len(self.picture_names))
