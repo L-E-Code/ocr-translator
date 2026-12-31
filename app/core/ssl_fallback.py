@@ -1,10 +1,6 @@
 """
 Model downloads on machines with outdated certificates.
 
-EasyOCR downloads its models through urllib. Certificates are verified normally; only when the download fails
-because of the certificate check is it retried once with verification off, and only for that retry. Everything else
-(update check, Groq, translators) never runs unverified.
-
 RapidOCR downloads its models through requests. A failed certificate check is retried once against the Windows
 certificate store (`truststore`), which still verifies the server: it fixes a root certificate that Python does not
 know but Windows does, and never turns verification off.
@@ -17,7 +13,6 @@ from core.logger_config import get_logger
 
 logger = get_logger("SSL")
 
-_lock = threading.Lock()
 _rapidocr_lock = threading.Lock()
 
 
@@ -33,18 +28,6 @@ def is_certificate_error(error):
                 return True
         error = error.__cause__ or error.__context__
     return False
-
-
-@contextmanager
-def unverified_https():
-    """urllib's default HTTPS context without certificate verification, restored on exit (one at a time)."""
-    with _lock:
-        original = ssl._create_default_https_context
-        ssl._create_default_https_context = ssl._create_unverified_context
-        try:
-            yield
-        finally:
-            ssl._create_default_https_context = original
 
 
 @contextmanager
@@ -90,17 +73,4 @@ def rapidocr_certificate_fallback(func, *args, **kwargs):
             raise
         logger.warning("Certificate check failed during a download; retrying once with the Windows certificate store.")
     with windows_certificates_for_rapidocr():
-        return func(*args, **kwargs)
-
-
-def with_certificate_fallback(func, *args, **kwargs):
-    """Calls func; if it fails on the certificate check, calls it once more with verification off."""
-    try:
-        return func(*args, **kwargs)
-    except Exception as error:
-        if not is_certificate_error(error):
-            raise
-        logger.warning("Certificate check failed during a download; retrying once without verification "
-                       "(this computer probably has outdated certificates).")
-    with unverified_https():
         return func(*args, **kwargs)

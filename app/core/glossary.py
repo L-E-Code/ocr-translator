@@ -15,10 +15,10 @@ GLOSSARY_FILE = root_path("glossary.json")
 class Glossary:
     """
     User-editable glossary of fixed terms (glossary.json).
-    Format: {"草薙": "Kusanagi", "魔王": "Demon King"}. Also accepts per-language-pair sections:
+    Format: {"佐藤": "Sato", "魔王": "Demon King"}. Also accepts per-language-pair sections:
     {"ja-en": {"魔王": "Demon King"}, "ja-pt": {"魔王": "Demon King"}}.
-    A term that starts with "@" applies only to a speaker name that is exactly that term ("@巧克力": "Chocola"), so a
-    word that is also a name (巧克力 = chocolate) is not swapped inside the dialogue.
+    A term that starts with "@" applies only to a speaker name that is exactly that term ("@小雪": "Koyuki"), so a
+    word that is also a name (小雪 = light snow) is not swapped inside the dialogue.
     The file is re-read automatically when it changes, so it can be edited while the app is open.
     """
     def __init__(self, source, target, path=GLOSSARY_FILE):
@@ -75,7 +75,7 @@ class Glossary:
         return found
 
     def latin_terms(self):
-        """Terms written in Latin letters (character names that the game shows in English)."""
+        """Terms already written in Latin letters, such as names shown on screen."""
         self._reload_if_changed()
         return [k for k in self._terms if k.isascii() and any(c.isalpha() for c in k)]
 

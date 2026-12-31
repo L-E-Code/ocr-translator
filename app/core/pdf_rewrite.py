@@ -270,6 +270,6 @@ def save(writer, path, overlay, placements):
                                                        Transformation().translate(left, bottom), over=True)
     for page in writer.pages:
         page.compress_content_streams()
-    writer.compress_identical_objects(remove_duplicates=True, remove_unreferenced=True)
+    writer.compress_identical_objects()
     with open(path, "wb") as f:
         writer.write(f)

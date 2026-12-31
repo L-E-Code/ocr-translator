@@ -41,6 +41,12 @@ class Options:
     pages: str = None
     also_png: bool = False
     always_ocr: bool = False
+    audio: object = None  # core/audio_job.AudioOptions, for the audio files
+    is_cancelled: object = lambda: False  # asked in the middle of the units that take long
+
+
+class Stopped(Exception):
+    """A unit that was cancelled before it ended."""
 
 
 @dataclass
@@ -49,14 +55,19 @@ class Unit:
     label: str
     run: object  # () -> (results, source)
     write: object = None  # (results) -> None, for outputs made page by page
+    counts: bool = True  # False for a step that translates nothing: with only those done, the file failed
+    reuse: object = None  # (path, output position) -> None, for already exported PDF pages
 
 
 def handles(path, options_have_overlay):
-    """Word and text files are always documents; a PDF is one when a translated file with real text is wanted."""
-    return inputs.is_text_document(path) or (inputs.is_pdf(path) and options_have_overlay)
+    """Word, text and audio files are always documents; a PDF is one when a translated file with real text is wanted."""
+    return inputs.is_audio(path) or inputs.is_text_document(path) or (inputs.is_pdf(path) and options_have_overlay)
 
 
 def open_job(path, options):
+    if inputs.is_audio(path):
+        from core.audio_job import AudioJob
+        return AudioJob(path, options)
     if inputs.is_pdf(path):
         return PdfJob(path, options)
     return TextJob(path, options)
@@ -189,6 +200,7 @@ class PdfJob(_Job):
         self.placements = {}  # page of the writer -> (page of the overlay, left, bottom)
         self.done = 0
         self.seen_pictures = set()
+        self.previous_outputs = {}
         self.scanned = options.always_ocr or self._is_scan()
 
     def _is_scan(self):
@@ -203,7 +215,23 @@ class PdfJob(_Job):
 
     def units(self):
         for position, number in enumerate(self.chosen):
-            yield Unit(number, self.name, lambda position=position: self._run(position))
+            yield Unit(number, self.name, lambda position=position: self._run(position),
+                       reuse=lambda artifact, position=position: self._reuse(position, artifact))
+
+    def _reuse(self, position, artifact):
+        from pypdf import PdfReader
+        from pypdf.generic import NameObject
+        path, exported_position = artifact
+        if path not in self.previous_outputs:
+            self.previous_outputs[path] = PdfReader(path)
+        page = self.writer.pages[position]  # the page itself stays: bookmarks and links point to it
+        made = self.previous_outputs[path].pages[exported_position]
+        for key in ("/Contents", "/Resources"):
+            if key in made:
+                page[NameObject(key)] = made.raw_get(key).clone(self.writer)
+            elif key in page:
+                del page[key]
+        self.done = position + 1
 
     def _run(self, position):
         from core import pdf_layout
@@ -231,8 +259,8 @@ class PdfJob(_Job):
         background, blocks = self.overlay.picture_blocks(image, results, scale)
         if not blocks:
             return
-        pdf_rewrite.blank(self.writer.pages[position])
         index = self.overlay.add_page(layout.width, layout.height, blocks, [], background)
+        pdf_rewrite.blank(self.writer.pages[position])
         self.placements[position] = (index, layout.left, layout.bottom)
 
     def _scanned_page(self, position, page, layout):
@@ -272,6 +300,8 @@ class PdfJob(_Job):
                 kept.remove(b)
                 blocks.append(replace(b))
                 remove |= b.ops
+        obstacles = [b.rect for b in layout.paragraphs] + list(layout.images)
+        index = self.overlay.add_page(layout.width, layout.height, blocks, obstacles)
         try:
             pdf_rewrite.remove_text(self.writer, self.writer.pages[position], layout, remove)
         except Exception as e:  # an unusual content stream: the page becomes a picture with real text on it
@@ -281,8 +311,6 @@ class PdfJob(_Job):
                       "box": [[b.rect[0] * scale, b.rect[1] * scale], [b.rect[2] * scale, b.rect[3] * scale]]} for b in blocks]
             self._write_over_picture(position, layout, image, scale, items)
             return results
-        obstacles = [b.rect for b in layout.paragraphs] + list(layout.images)
-        index = self.overlay.add_page(layout.width, layout.height, blocks, obstacles)
         self.placements[position] = (index, layout.left, layout.bottom)
         return results
 

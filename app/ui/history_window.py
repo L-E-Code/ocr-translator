@@ -3,7 +3,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QScrollArea, QLineEdit,
     QApplication, QFileDialog
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, pyqtSignal
 
 from ui import ui_theme
 from ui.ui_theme import DialogueCard, icon_button
@@ -12,11 +12,12 @@ from ui.i18n import tr
 
 class HistoryCardWidget(DialogueCard):
     """Card for one history line (speaker, time, translation and original)."""
-    def __init__(self, speaker, original, translation, timestamp):
+    def __init__(self, speaker, original, translation, timestamp, parts=None):
         super().__init__(speaker, original, translation, timestamp=timestamp, compact=True)
+        self.set_content(speaker, original, translation, animate=False, parts=parts)
 
-    def update_content(self, speaker, original, translation):
-        self.set_content(speaker, original, translation)
+    def update_content(self, speaker, original, translation, parts=None):
+        self.set_content(speaker, original, translation, parts=parts)
 
 
 class HistoryWindow(QWidget):
@@ -24,6 +25,8 @@ class HistoryWindow(QWidget):
     Window dedicated to the session's translation history, with search,
     text export and smart auto-scrolling.
     """
+    edit_requested = pyqtSignal(object)  # the card whose translation the user wants to correct
+
     def __init__(self):
         super().__init__()
         self.cards = []
@@ -104,7 +107,7 @@ class HistoryWindow(QWidget):
             card.retranslate()
         self.apply_filter()
 
-    def add_entry(self, speaker, original, translation, timestamp=None):
+    def add_entry(self, speaker, original, translation, timestamp=None, parts=None):
         if not original and not translation:
             return
 
@@ -115,7 +118,8 @@ class HistoryWindow(QWidget):
         scrollbar = self.scroll.verticalScrollBar()
         was_at_bottom = scrollbar.value() >= (scrollbar.maximum() - 40)
 
-        card = HistoryCardWidget(speaker, original, translation, timestamp)
+        card = HistoryCardWidget(speaker, original, translation, timestamp, parts)
+        card.edit_requested.connect(self.edit_requested)
         self.cards.append(card)
         self.scroll_layout.addWidget(card)
         card.setVisible(self._matches_filter(card))
@@ -126,12 +130,12 @@ class HistoryWindow(QWidget):
             QApplication.processEvents()
             scrollbar.setValue(scrollbar.maximum())
 
-    def update_last_entry(self, speaker, original, translation):
+    def update_last_entry(self, speaker, original, translation, parts=None):
         if not self.cards:
-            self.add_entry(speaker, original, translation)
+            self.add_entry(speaker, original, translation, parts=parts)
             return
         last_card = self.cards[-1]
-        last_card.update_content(speaker, original, translation)
+        last_card.update_content(speaker, original, translation, parts)
         last_card.setVisible(self._matches_filter(last_card))
 
     def clear_history(self):

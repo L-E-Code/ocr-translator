@@ -8,7 +8,10 @@ from core.capture import foreground_window_title
 from core import config_manager
 from ui.i18n import tr
 from core.glossary import glossary_path, list_glossary_files
+from core.translation_cache import PersistentTranslationCache
 from ui.glossary_editor import GlossaryEditor
+from ui.rules_editor import RulesEditor
+from ui.translation_editor import CorrectionDialog, TranslationEditor
 from core.logger_config import get_logger
 
 logger = get_logger("Launcher")
@@ -54,7 +57,7 @@ class ProfilesMixin:
 
     def on_new_profile(self):
         suggestion = self.active_profile or self.edit_window.text().strip()[:40]
-        name, ok = QInputDialog.getText(self, tr("Save profile"), tr("Profile name (for example, the game's name):"),
+        name, ok = QInputDialog.getText(self, tr("Save profile"), tr("Profile name:"),
                                         text=suggestion)
         name = name.strip()[:40]
         if not ok or not name:
@@ -89,7 +92,7 @@ class ProfilesMixin:
     def _ask_profile_name(self, title, suggestion):
         """Asks for a profile name that is not used by another profile; '' if cancelled."""
         while True:
-            name, ok = QInputDialog.getText(self, title, tr("Profile name (for example, the game's name):"), text=suggestion)
+            name, ok = QInputDialog.getText(self, title, tr("Profile name:"), text=suggestion)
             name = name.strip()[:40]
             if not ok or not name:
                 return ""
@@ -152,7 +155,7 @@ class ProfilesMixin:
         GlossaryEditor(self.glossary_file, source, target, self).exec()
 
     def on_new_glossary(self):
-        text, ok = QInputDialog.getText(self, tr("New glossary"), tr("Name (for example, the game's name):"),
+        text, ok = QInputDialog.getText(self, tr("New glossary"), tr("Glossary name:"),
                                         text=self.active_profile or self.edit_window.text().strip()[:30])
         slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in text.strip()).strip("_")[:40]
         if not ok or not slug:
@@ -171,8 +174,60 @@ class ProfilesMixin:
         self.schedule_save()
         self.on_edit_glossary()
 
+    # ------------------------------------------------------------------
+    # Cleaning rules and corrections
+    # ------------------------------------------------------------------
+    def show_rules_count(self):
+        count = len(self.text_rules)
+        self.lbl_rules.setText(tr("Text") if not count else tr("Text · 1 rule") if count == 1 else tr("Text · {n} rules", n=count))
+
+    def on_edit_rules(self):
+        editor = RulesEditor(self.text_rules, self)
+        if editor.exec():
+            self.text_rules = editor.rules
+            self.show_rules_count()
+            self.schedule_save()
+
+    def _engine_for(self, source, target):
+        """The loaded engine, if it translates between these languages."""
+        engine = self.ocr_engine
+        same = engine is not None and (engine.source_lang, engine.target_lang) == (source, target)
+        return engine if same else None
+
+    def _save_correction(self, original, translation):
+        """Stores a correction for the languages chosen here and shows it at once if its line is on the screen."""
+        source, target = self.selected_langs()
+        engine = self._engine_for(source, target)
+        if engine is None:
+            store = PersistentTranslationCache()
+            try:
+                return store.correct(source, target, original, translation)
+            finally:
+                store.close()
+        saved = engine.correct_translation(original, translation)
+        if saved and self.worker:
+            self.worker.request_refresh()
+        return saved
+
+    def on_correct_card(self, card):
+        """The pencil of a card (reading panel or history)."""
+        dialog = CorrectionDialog(card.parts, self._save_correction, card.window())
+        dialog.exec()
+        if dialog.changes:
+            card.apply_corrections(dialog.changes)
+
+    def on_edit_translations(self):
+        source, target = self.selected_langs()
+        engine = self._engine_for(source, target)
+        store = engine.disk_cache if engine else PersistentTranslationCache()
+        try:
+            TranslationEditor(store, source, target, self._save_correction, self).exec()
+        finally:
+            if engine is None:
+                store.close()
+
     def auto_profile_tick(self):
-        """Loads the profile whose 'Game window' matches the foreground window."""
+        """Loads the profile whose target window matches the foreground window."""
         if self.is_running or self.is_starting or not self.profiles or not self.chk_auto_profile.isChecked():
             return
         title = foreground_window_title(exclude_pid=os.getpid())
@@ -187,4 +242,4 @@ class ProfilesMixin:
         name = max(matches)[1]
         if name != self.active_profile:
             self.apply_profile(name)
-            self.set_status(tr("Profile “{name}” activated by the game window", name=name), "idle")
+            self.set_status(tr("Profile “{name}” activated by the foreground window", name=name), "idle")

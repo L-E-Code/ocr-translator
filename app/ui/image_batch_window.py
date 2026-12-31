@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, QSize, pyqtSignal
 from PyQt6.QtGui import QKeySequence, QShortcut
 
-from core import batch, config_manager, inputs, drawn_text
+from core import audio_job, batch, config_manager, inputs, drawn_text, speech
 from core.logger_config import get_logger
 from core.reading_modes import MODE_DIALOGUE, MODE_DOCUMENT, MODE_REDRAW
 from ui import card_render
@@ -57,6 +57,10 @@ class ImageBatchWindow(QWidget):
         self.status = {}  # path -> last status of the file
         self.outputs = {}  # path -> the translated files written for it
         self.page_rows = {}  # path -> the report rows read from it
+        self.preview_runs = {}
+        self.checkpoints = {}
+        self.editable_pages = {}
+        self.edit_renderers = {}
         self.clipboard_dir = None  # where pasted images are kept until the program closes
         self.out_dir_used = None
         self.last_dir = None  # the folder the file picker opened last
@@ -120,7 +124,7 @@ class ImageBatchWindow(QWidget):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             row.addWidget(b)
         files.body.addLayout(row)
-        hint = QLabel(tr("Images (PNG, JPG, WebP, BMP, TIFF, GIF), PDF, Word (DOCX), text (TXT, MD) and CBZ. Drag files here or press Ctrl+V to paste an image. Double-click a finished file to compare."))
+        hint = QLabel(tr("Images (PNG, JPG, WebP, BMP, TIFF, GIF), PDF, Word (DOCX), text (TXT, MD), CBZ and audio (MP3, WAV, M4A, FLAC, OGG…). Drag files here or press Ctrl+V to paste an image. Double-click a finished file to compare."))
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         files.body.addWidget(hint)
@@ -164,6 +168,31 @@ class ImageBatchWindow(QWidget):
         self.chk_png.toggled.connect(self.save_settings)
         self.docs.body.addWidget(self.chk_png)
         content_layout.addWidget(self.docs)
+
+        self.audio = Card(tr("Audio"))
+        lbl_audio = QLabel(tr("What is said becomes subtitles in the target language. Choose the language spoken in the audio as the source language."))
+        lbl_audio.setObjectName("hint")
+        lbl_audio.setWordWrap(True)
+        self.audio.body.addWidget(lbl_audio)
+        audio_row = QHBoxLayout()
+        audio_row.setSpacing(8)
+        lbl_transcribe = QLabel(tr("Transcribe"))
+        lbl_transcribe.setObjectName("muted")
+        self.combo_audio = QComboBox()
+        self.combo_audio.addItem(tr("On this computer"), speech.LOCAL)
+        self.combo_audio.addItem(tr("On Groq (sends the audio to the internet)"), speech.GROQ)
+        self.combo_audio.setToolTip(tr("On this computer, Whisper runs on an Intel graphics card if there is one, otherwise on the processor; the first time, it downloads a model of 0.8 to 1.6 GB. "
+                                       "Groq needs a key and has usage limits."))
+        audio_row.addWidget(lbl_transcribe)
+        audio_row.addWidget(self.combo_audio, 1)
+        self.audio.body.addLayout(audio_row)
+        self.chk_video = QCheckBox(tr("Video with the subtitles (MP4)"))
+        self.chk_video.setToolTip(tr("The audio over a plain background, with the subtitles drawn on the picture"))
+        self.chk_srt = QCheckBox(tr("Subtitle file (SRT)"))
+        self.chk_srt.setToolTip(tr("Can be edited, and opened by video players and editors"))
+        self.audio.body.addWidget(self.chk_video)
+        self.audio.body.addWidget(self.chk_srt)
+        content_layout.addWidget(self.audio)
 
         area = Card(tr("Area to read"))
         mode_row = QHBoxLayout()
@@ -276,7 +305,8 @@ class ImageBatchWindow(QWidget):
         self.list_files.itemSelectionChanged.connect(self.refresh_preview_button)
         root.addWidget(run)
 
-        for c in (self.chk_images, self.chk_txt, self.chk_csv, self.chk_share):
+        self.combo_audio.currentIndexChanged.connect(self.save_settings)
+        for c in (self.chk_images, self.chk_txt, self.chk_csv, self.chk_share, self.chk_video, self.chk_srt):
             c.toggled.connect(self.save_settings)
         paste = QShortcut(QKeySequence(QKeySequence.StandardKey.Paste), self)
         paste.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)  # the window is a page of the launcher now
@@ -305,6 +335,9 @@ class ImageBatchWindow(QWidget):
         self.chk_ocr.setChecked(config["batch_always_ocr"])
         self.chk_pictures.setChecked(config["batch_translate_pictures"])
         self.chk_drawn_text.setChecked(config["batch_read_drawn_text"])
+        self.combo_audio.blockSignals(True)
+        self.combo_audio.setCurrentIndex(max(0, self.combo_audio.findData(config["batch_audio_engine"])))
+        self.combo_audio.blockSignals(False)
         self.region = config["batch_region"]
         self.chk_region.blockSignals(True)
         self.chk_region.setChecked(config["batch_use_region"] and self.region is not None)
@@ -312,6 +345,8 @@ class ImageBatchWindow(QWidget):
         self.refresh_region_label()
         self.chk_txt.setChecked(config["batch_export_txt"])
         self.chk_csv.setChecked(config["batch_export_csv"])
+        self.chk_video.setChecked(config["batch_audio_video"])
+        self.chk_srt.setChecked(config["batch_audio_srt"])
         self.chk_share.setChecked(config["batch_share_context"])
         self.out_dir = config["batch_output_dir"]
         self.last_dir = config["batch_last_dir"]
@@ -325,6 +360,9 @@ class ImageBatchWindow(QWidget):
             "batch_always_ocr": self.chk_ocr.isChecked(),
             "batch_translate_pictures": self.chk_pictures.isChecked(),
             "batch_read_drawn_text": self.chk_drawn_text.isChecked(),
+            "batch_audio_engine": self.combo_audio.currentData(),
+            "batch_audio_video": self.chk_video.isChecked(),
+            "batch_audio_srt": self.chk_srt.isChecked(),
             "batch_use_region": self.chk_region.isChecked(),
             "batch_region": self.region,
             "batch_export_images": self.chk_images.isChecked(),
@@ -354,7 +392,7 @@ class ImageBatchWindow(QWidget):
 
     def choose_region(self):
         """Draws the area on the first page of the list. Returns True if an area is now set."""
-        files = [p for p in self.paths() if not inputs.is_text_document(p)]  # Word and text files have no area
+        files = [p for p in self.paths() if not (inputs.is_text_document(p) or inputs.is_audio(p))]  # these have no area
         if not files:
             QMessageBox.information(self, tr("Translate files"), tr("Add at least one image or PDF."))
             return False
@@ -429,6 +467,7 @@ class ImageBatchWindow(QWidget):
         self.lbl_documents.setVisible(has_rewritable)
         self.chk_pictures.setVisible(has_pictures)
         self.docs.setVisible(has_pages or has_rewritable)
+        self.audio.setVisible(any(inputs.is_audio(p) for p in files))
 
     def set_row_status(self, path, status):
         for i in range(self.list_files.count()):
@@ -523,7 +562,8 @@ class ImageBatchWindow(QWidget):
 
     def forget(self, path):
         """A file left the list: its results are no longer needed, and a pasted picture is deleted."""
-        for table in (self.status, self.outputs, self.page_rows):
+        for table in (self.status, self.outputs, self.page_rows, self.editable_pages, self.edit_renderers,
+                  self.preview_runs, self.checkpoints):
             table.pop(path, None)
         if self.clipboard_dir and os.path.dirname(path) == self.clipboard_dir:
             try:
@@ -565,7 +605,8 @@ class ImageBatchWindow(QWidget):
             self.lbl_style.setEnabled(False)
         self.btn_cancel.setEnabled(busy)
         self.chk_region.setEnabled(not busy)
-        for w in (self.edit_pages, self.combo_quality, self.chk_png, self.chk_ocr, self.chk_pictures, self.combo_mode):
+        for w in (self.edit_pages, self.combo_quality, self.chk_png, self.chk_ocr, self.chk_pictures, self.combo_mode,
+                  self.combo_audio, self.chk_video, self.chk_srt):
             w.setEnabled(not busy)
         self.refresh_region_label()
         self.refresh_retry_button()
@@ -586,7 +627,9 @@ class ImageBatchWindow(QWidget):
         if not files:
             QMessageBox.information(self, tr("Translate files"), tr("Add at least one file."))
             return
-        if not (self.chk_images.isChecked() or self.chk_txt.isChecked() or self.chk_csv.isChecked()):
+        report = self.chk_txt.isChecked() or self.chk_csv.isChecked()
+        wanted = {True: self.chk_video.isChecked() or self.chk_srt.isChecked(), False: self.chk_images.isChecked()}  # is it audio?
+        if not report and not all(wanted[inputs.is_audio(p)] for p in files):
             QMessageBox.information(self, tr("Translate files"), tr("Choose at least one thing to export."))
             return
         pages = self.edit_pages.text().strip() or None
@@ -598,7 +641,7 @@ class ImageBatchWindow(QWidget):
         for path in files:
             self.set_row_status(path, "waiting")
         self.expected = self.count_pages(files, pages)
-        total_pages = sum(self.expected.values())
+        total_pages = sum(n for p, n in self.expected.items() if not inputs.is_audio(p))
         has_text_files = any(inputs.is_text_document(p) for p in files)
         if (self.combo_mode.currentData() == MODE_DOCUMENT or has_text_files) and total_pages > LARGE_BATCH_PAGES:
             answer = QMessageBox.question(
@@ -613,10 +656,18 @@ class ImageBatchWindow(QWidget):
         self.progress.setVisible(True)
         self.btn_open.setEnabled(False)
         self.run_files = files
+        self.preview_settings = (self.combo_quality.currentData(), pages)
         for path in files:
+            if only:
+                self.keep_corrections(path)
+            else:
+                self.checkpoints.pop(path, None)
             self.status[path] = "waiting"
             self.outputs.pop(path, None)
             self.page_rows[path] = []
+            self.editable_pages.pop(path, None)
+            self.edit_renderers.pop(path, None)
+            self.preview_runs.pop(path, None)
         if not (only and self.out_dir_used):  # a retry writes next to the first run
             self.out_dir_used = self.resolve_out_dir(files)
         self.lbl_status.setText(tr("Loading AI engines…"))
@@ -624,6 +675,17 @@ class ImageBatchWindow(QWidget):
         self.cancel_loading = False
         self.set_busy(True)
         self.engine_provider(self.on_engine_ready, self.on_engine_error)
+
+    def keep_corrections(self, path):
+        """Before a retry: the pages corrected in the preview, with nothing left to translate, are used as they are."""
+        if path not in self.checkpoints:
+            return
+        _, completed = self.checkpoints[path]
+        for index, items in self.editable_pages.get(path, {}).items():
+            if any(r.get("preview_edited") for r in items) and not any(batch.is_failed_translation(r["translation"]) for r in items):
+                source, engine_name = completed[index][1:3] if index in completed else ("ocr", "cache")
+                results = [{k: v for k, v in r.items() if k != "preview_edited"} for r in items]
+                completed[index] = (results, source, engine_name, None)
 
     def on_engine_error(self, message):
         self.progress.setVisible(False)
@@ -641,6 +703,9 @@ class ImageBatchWindow(QWidget):
             self.set_busy(False)
             return
         render = self.make_renderer() if self.chk_images.isChecked() else None
+        if render:
+            for path in files:
+                self.edit_renderers[path] = ((render, self.combo_quality.currentData()), getattr(engine, "translator", None))
         # With the "in place" style a PDF becomes a new PDF with real text; the strip style keeps pictures of the pages
         real_text = render is not None and self.combo_style.currentData() != card_render.STYLE_STRIP
         redraw = render is not None and self.combo_style.currentData() == card_render.STYLE_REDRAW
@@ -653,30 +718,44 @@ class ImageBatchWindow(QWidget):
                                   overlay_factory=PdfOverlay if real_text else None,
                                   translate_pictures=self.chk_pictures.isChecked(),
                                   picture_mode=MODE_REDRAW if redraw else None,
-                                  page_extras=self.make_drawn_text_reader(engine) if redraw and self.chk_drawn_text.isChecked() else None)
+                                  page_extras=self.make_drawn_text_reader(engine) if redraw and self.chk_drawn_text.isChecked() else None,
+                                  audio=self.make_audio_options(files),
+                                  resume={path: self.checkpoints[path] for path in files if path in self.checkpoints},
+                                  resume_variant=self.combo_style.currentData())
         self.worker.progress.connect(self.on_progress)
         self.worker.page_done.connect(self.on_page_done)
+        self.worker.page_editable.connect(self.on_page_editable)
         self.worker.file_done.connect(self.on_file_done)
         self.worker.finished_signal.connect(self.on_finished)
         self.worker.start()
 
+    def make_audio_options(self, files):
+        """How the audio files are transcribed and what is made of them; None without any."""
+        if not any(inputs.is_audio(p) for p in files):
+            return None
+        if self.combo_audio.currentData() == speech.GROQ:
+            transcriber = speech.GroqWhisper(sleep=self.pause)
+        else:
+            transcriber = speech.LocalWhisper()
+        return audio_job.AudioOptions(transcriber, video=self.chk_video.isChecked(), srt=self.chk_srt.isChecked())
+
+    def pause(self, seconds):
+        """The wait for the limit of a service to reset, which Cancel and closing the program cut short."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and self.worker is not None and not self.worker.cancelled:
+            time.sleep(0.1)
+
     def make_drawn_text_reader(self, engine):
         """Adds to a page's results the text only the vision model reads; None without a Groq key."""
         translator = getattr(engine, "translator", None)
-        clients = [slot.client for slot in getattr(translator, "_slots", [])]
+        clients = getattr(translator, "groq_clients", [])
         if not clients:
             return None
-
-        def pause(seconds):
-            """The wait for the limit of the service to reset, which Cancel and closing the program cut short."""
-            end = time.monotonic() + seconds
-            while time.monotonic() < end and self.worker is not None and not self.worker.cancelled:
-                time.sleep(0.1)
 
         def read(image, results):
             boxes = getattr(getattr(engine, "engine", None), "last_boxes", None) or []
             return drawn_text.add_unread_text(image, results, boxes, clients, translator.source, translator.target,
-                                              sleep=pause)
+                                              sleep=self.pause)
         return read
 
     def make_renderer(self):
@@ -706,6 +785,9 @@ class ImageBatchWindow(QWidget):
         counts = {}
         for path in files:
             try:
+                if inputs.is_audio(path):
+                    counts[path] = audio_job.unit_count(path, self.chk_video.isChecked())
+                    continue
                 counts[path] = max(1, inputs.count_pages(path, pages if inputs.is_pdf(path) else None))
             except Exception:
                 counts[path] = 1
@@ -717,11 +799,17 @@ class ImageBatchWindow(QWidget):
     def on_progress(self, file_n, file_count, page_n, page_count, label):
         self.progress.setValue(self.pages_before(file_n - 1) + page_n - 1)
         self.set_row_status(self.run_files[file_n - 1], "reading")
-        self.lbl_status.setText(tr("File {file}/{files} · page {page}/{pages} — {name}", file=file_n, files=file_count,
-                                   page=page_n, pages=page_count, name=label))
+        values = {"file": file_n, "files": file_count, "page": page_n, "pages": page_count, "name": label}
+        if inputs.is_audio(self.run_files[file_n - 1]):
+            self.lbl_status.setText(tr("File {file}/{files} · step {page}/{pages} — {name}", **values))
+        else:
+            self.lbl_status.setText(tr("File {file}/{files} · page {page}/{pages} — {name}", **values))
 
     def on_page_done(self, path, page_index, rows):
         self.page_rows.setdefault(path, []).extend(rows)
+
+    def on_page_editable(self, path, page_index, results):
+        self.editable_pages.setdefault(path, {})[page_index] = results
 
     def on_file_done(self, path, status, message):
         self.status[path] = status
@@ -732,6 +820,12 @@ class ImageBatchWindow(QWidget):
         self.worker = None
         files = self.run_files
         self.outputs.update(summary.get("outputs", {}))
+        self.checkpoints.update(summary.get("checkpoints", {}))
+        for path in files:
+            if self.status.get(path) == batch.DONE:
+                self.checkpoints.pop(path, None)
+            self.preview_runs[path] = (*self.preview_settings, summary.get("output_pages", {}).get(path, ()),
+                                       summary.get("incomplete_pages", {}).get(path, ()))
         counts = {s: sum(1 for v in summary["status"].values() if v == s)
                   for s in (batch.DONE, batch.PARTIAL, batch.FAILED, batch.CANCELLED)}
         written = list(summary.get("images", []))
@@ -790,8 +884,11 @@ class ImageBatchWindow(QWidget):
         path = self.selected_path()
         if path is None or self.status.get(path) not in (batch.DONE, batch.PARTIAL):
             return
-        dialog = PreviewDialog(path, self.outputs.get(path, []), self.page_rows.get(path, []),
-                               self.combo_quality.currentData(), self.edit_pages.text().strip() or None, self)
+        dpi, pages, output_pages, incomplete_pages = self.preview_runs[path]
+        renderer, translator = self.edit_renderers.get(path, (None, None))
+        dialog = PreviewDialog(path, self.outputs.get(path, []), self.page_rows.get(path, []), dpi, pages, self,
+                       editable=self.editable_pages.get(path), renderer=renderer, translator=translator,
+                       output_pages=output_pages, incomplete_pages=incomplete_pages)
         dialog.exec()
 
     def open_output_folder(self):

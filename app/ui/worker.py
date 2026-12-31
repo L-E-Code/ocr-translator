@@ -18,6 +18,14 @@ SETTLE_POLL = 0.06
 MAX_SETTLE_WAIT = 2.5
 # Minimum thumbnail difference to consider that the screen changed
 CHANGE_DIFF = 0.8
+# The thumbnail is also compared in squares of this many pixels: in a region as large as the screen, a label that changes
+# hardly moves the average of the whole
+TILE = 8
+TILE_DIFF = 7.0
+# Readings in a row in which a square changed and the text did not (a blinking arrow, an animated icon) before it is
+# ignored, and seconds without changing until it counts again
+RESTLESS_READS = 2
+RESTLESS_FORGET = 30.0
 # Minimum difference to defer the translation after OCR (higher: ignores subtle animations)
 DEFER_DIFF = 2.0
 CYCLE_PAUSE = 0.03
@@ -31,15 +39,50 @@ RETRY_FAILED = 10.0
 
 class _RegionState:
     """Tracking state of one capture region."""
-    def __init__(self, base):
+    def __init__(self, base, default_role='dialogue'):
         self.base = base
         self.label = base.get('label')
+        self.role = base.get('role', default_role)  # 'dialogue', 'speaker' (who is speaking) or 'independent'
+        self.speaker = ''  # the name read last, in a speaker region
         self.prev_thumb = None
         self.last_processed_thumb = None  # thumbnail of the last frame that went through OCR
         self.deferred_last_cycle = False
         self.read_again = False  # the last frame was not finished (deferred or failed): an equal one is read too
         self.retry_at = None  # when to translate again a line that no service translated
         self.missing_logged = False
+        self.restless = {}  # square of the thumbnail -> [readings it caused in vain, last time it changed]
+
+    def differs(self, a, b):
+        """True if two thumbnails of the region differ enough to read it (again)."""
+        if WorkerThread._thumb_diff(a, b) >= CHANGE_DIFF:
+            return True
+        now = time.time()
+        found = False
+        for tile in changed_tiles(a, b):
+            entry = self.restless.get(tile)
+            if entry is None:
+                found = True
+                continue
+            if now - entry[1] > RESTLESS_FORGET:
+                entry[0] = 0
+            entry[1] = now
+            found = found or entry[0] < RESTLESS_READS
+        return found
+
+    def learn(self, tiles, text_changed):
+        """After a reading caused by these squares: the ones that bring no new text end up ignored."""
+        for tile in tiles:
+            entry = self.restless.setdefault(tile, [0, time.time()])
+            entry[0] = 0 if text_changed else entry[0] + 1
+            entry[1] = time.time()
+
+
+def changed_tiles(a, b):
+    """The squares (row, column) of two thumbnails that differ."""
+    diff = np.abs(a.astype(np.float32) - b.astype(np.float32))
+    rows, cols = diff.shape[0] // TILE, diff.shape[1] // TILE
+    means = diff[:rows * TILE, :cols * TILE].reshape(rows, TILE, cols, TILE).mean(axis=(1, 3))
+    return [tuple(int(v) for v in tile) for tile in np.argwhere(means >= TILE_DIFF)]
 
 
 class WorkerThread(QThread):
@@ -52,18 +95,24 @@ class WorkerThread(QThread):
     info_signal = pyqtSignal(dict)  # translation engine used and latency of the last cycle
     region_cleared = pyqtSignal(object)  # label of a region where no text was found on the screen
     health_signal = pyqtSignal(str, bool, str)  # (kind 'capture' | 'ocr', working, error message): failing for several cycles in a row
-    capture_status = pyqtSignal(bool, str)  # (window available, window title): the followed game window went away / came back
+    capture_status = pyqtSignal(bool, str)  # (window available, window title): tracked window lost or restored
 
     def __init__(self, capture_region, ocr_engine, debounce_ms=200):
         super().__init__()
         # Maximum wait for the typewriter effect to settle (abrupt screen changes skip the wait)
         self.debounce = max(0, int(debounce_ms)) / 1000.0
         regions = capture_region if isinstance(capture_region, (list, tuple)) else [capture_region]
-        self.regions = [_RegionState(dict(r)) for r in regions if r]
+        self.regions = [_RegionState(dict(r), 'dialogue' if i == 0 else 'independent')
+                        for i, r in enumerate(r for r in regions if r)]
+        if all(state.role == 'speaker' for state in self.regions):
+            for state in self.regions:
+                state.role = 'dialogue'  # a name alone, with no line to give it to, is translated like any text
+        self.regions.sort(key=lambda state: state.role != 'speaker')  # the name is known before its line is translated
         self.ocr_engine = ocr_engine
         self.running = True
         self.paused = False
         self.force_reload = False
+        self.refresh = False
         self._missing = set()  # regions whose window is not available right now
         self._failures = {"capture": 0, "ocr": 0}  # consecutive failures per kind
         self._alerted = set()  # kinds currently reported to the user
@@ -75,6 +124,16 @@ class WorkerThread(QThread):
     def request_reload(self):
         """Requests a re-read of the screen and a new translation."""
         self.force_reload = True
+
+    def request_refresh(self):
+        """Shows the current text again without translating it again (one of its translations was corrected)."""
+        self.refresh = True
+
+    def _read_all_again(self):
+        """The next cycle reads every region even if its screen did not change."""
+        for state in self.regions:
+            state.last_processed_thumb = None
+            state.read_again = True
 
     def _report(self, kind, error=None):
         """Counts a failure (error given) or a success of a kind; warns the user when it persists and when it recovers."""
@@ -92,7 +151,8 @@ class WorkerThread(QThread):
     @staticmethod
     def _thumb(frame):
         # Shrinks the BGRA frame first: only the tiny thumbnail goes through the grayscale conversion
-        return cv2.cvtColor(cv2.resize(frame, (128, 64)), cv2.COLOR_BGRA2GRAY)
+        # (INTER_AREA: every pixel counts, so thin letters are not skipped)
+        return cv2.cvtColor(cv2.resize(frame, (256, 128), interpolation=cv2.INTER_AREA), cv2.COLOR_BGRA2GRAY)
 
     @staticmethod
     def _thumb_diff(a, b):
@@ -133,7 +193,7 @@ class WorkerThread(QThread):
             if nxt is None or nxt.size == 0:
                 continue
             nxt_thumb = self._thumb(nxt)
-            if self._thumb_diff(nxt_thumb, thumb) >= CHANGE_DIFF:
+            if state.differs(nxt_thumb, thumb):
                 last_change = time.time()
             frame, thumb = nxt, nxt_thumb
         return frame, thumb
@@ -158,6 +218,16 @@ class WorkerThread(QThread):
             return False
         return self._thumb_diff(self._thumb(current), state.last_processed_thumb) >= DEFER_DIFF
 
+    def _set_speaker(self, state, speaker):
+        """The name in a speaker region changed: the dialogue on the screen is read again, now as said by that person."""
+        if speaker == state.speaker:
+            return
+        state.speaker = speaker
+        for target in self.regions:
+            if target.role == 'dialogue':
+                target.last_processed_thumb = None
+                target.read_again = True
+
     def _process_region(self, sct, state, is_reload):
         """One cycle of a region. Returns True if OCR ran, False if there was nothing new."""
         if state.retry_at is not None and time.time() >= state.retry_at:
@@ -179,6 +249,9 @@ class WorkerThread(QThread):
             return False
 
         if frame_np is None or frame_np.size == 0:
+            if state.role == 'speaker':
+                self._set_speaker(state, '')
+                state.prev_thumb = state.last_processed_thumb = None
             return False
         self._report("capture")
 
@@ -188,7 +261,7 @@ class WorkerThread(QThread):
             if state.prev_thumb is not None:
                 diff = self._thumb_diff(thumb, state.prev_thumb)
                 # Practically identical screen
-                if diff < CHANGE_DIFF and not state.read_again:
+                if not state.read_again and not state.differs(thumb, state.prev_thumb):
                     return False
                 is_scene_change = diff >= SCENE_CHANGE_DIFF
             else:
@@ -205,8 +278,13 @@ class WorkerThread(QThread):
         # Settled frame equal to the last one already processed (e.g. a background animation that went back to the
         # same state): there is nothing new to read
         if not is_reload and state.last_processed_thumb is not None:
-            if self._thumb_diff(thumb, state.last_processed_thumb) < CHANGE_DIFF:
+            if not state.differs(thumb, state.last_processed_thumb):
                 return False
+        # What made this reading necessary, when it was only a small part of the region
+        cause = []
+        if not is_reload and state.last_processed_thumb is not None:
+            if self._thumb_diff(thumb, state.last_processed_thumb) < CHANGE_DIFF:
+                cause = changed_tiles(thumb, state.last_processed_thumb)
         state.last_processed_thumb = thumb
         state.read_again = False
 
@@ -235,7 +313,18 @@ class WorkerThread(QThread):
                 self.info_signal.emit(dict(info))
 
         # 4. OCR and translation
+        read_text = getattr(self.ocr_engine, "screen_text", None)
+        text_before = read_text(state.label) if read_text else None
         try:
+            if state.role == 'speaker':
+                self._set_speaker(state, self.ocr_engine.read_speaker(bgra_to_rgb(frame_np)))
+                self._report("ocr")
+                return True
+            options = {}
+            if state.role == 'dialogue':
+                speaker = next((s.speaker for s in self.regions if s.speaker), '')
+                if speaker:
+                    options['speaker_hint'] = speaker
             results = self.ocr_engine.process_image(
                 bgra_to_rgb(frame_np),
                 offset_x=region.get('offset_x', 0),
@@ -245,6 +334,7 @@ class WorkerThread(QThread):
                 force_reload=is_reload,
                 should_abort_translation=lambda: self._should_defer(sct, state),
                 region_key=state.label,
+                **options,
             )
         except Exception as ocr_err:
             # One bad frame must not end the translation: logs it, warns if it keeps happening and goes on
@@ -255,6 +345,9 @@ class WorkerThread(QThread):
             time.sleep(FAILURE_PAUSE)
             return False
         self._report("ocr")
+
+        if read_text and cause:
+            state.learn(cause, read_text(state.label) != text_before)
 
         # 5. Final result (None: deferred, or the translation arrives later through on_translated)
         if results is None and state.deferred_last_cycle:
@@ -288,6 +381,10 @@ class WorkerThread(QThread):
                         if self.paused and not is_reload:
                             time.sleep(0.5)
                             continue
+
+                        if self.refresh:
+                            self.refresh = False
+                            self._read_all_again()
 
                         worked = False
                         for state in self.regions:

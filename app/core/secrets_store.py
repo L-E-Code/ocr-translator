@@ -14,6 +14,8 @@ SERVICE = "OCR Translator"
 ACCOUNT = "GROQ_API_KEY"        # the single key saved by older versions
 KEYS_ACCOUNT = "GROQ_API_KEYS"  # a JSON list of keys, in the order they are used
 
+AI_SERVER_ACCOUNT = "AI_SERVER_KEY"  # {"origin", "key"}: the key of the user's own AI server and the address it is for
+
 SOURCE_STORE = "store"  # Windows Credential Manager
 SOURCE_ENV = "env"      # .env file / environment variable
 
@@ -83,6 +85,35 @@ def _write_keys(keys):
             _delete(kr, ACCOUNT)
     except Exception as e:
         logger.warning(f"Could not save the keys in the credential store: {type(e).__name__}")
+        return False, str(e)
+    return True, ""
+
+
+def ai_server_key(url_origin):
+    """The key saved for the AI server at this origin ('' if none): a key is never sent to another address."""
+    kr = _keyring()
+    if kr is None:
+        return ""
+    try:
+        data = json.loads(kr.get_password(SERVICE, AI_SERVER_ACCOUNT) or "{}")
+        return data.get("key", "") if data.get("origin") == url_origin else ""
+    except Exception as e:
+        logger.warning(f"Could not read the AI server key: {type(e).__name__}")
+        return ""
+
+
+def set_ai_server_key(url_origin, key):
+    """Saves (or, with an empty key, removes) the key of the AI server. Returns (ok, error message)."""
+    kr = _keyring()
+    if kr is None:
+        return (not key), "the keyring package is not installed"
+    try:
+        if key:
+            kr.set_password(SERVICE, AI_SERVER_ACCOUNT, json.dumps({"origin": url_origin, "key": key}))
+        else:
+            _delete(kr, AI_SERVER_ACCOUNT)
+    except Exception as e:
+        logger.warning(f"Could not save the AI server key: {type(e).__name__}")
         return False, str(e)
     return True, ""
 

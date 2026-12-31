@@ -15,6 +15,7 @@ class SidebarWindow(QWidget):
     """
     pause_toggled = pyqtSignal(bool)  # True = Paused, False = Running
     reload_requested = pyqtSignal()
+    edit_requested = pyqtSignal(object)  # the card (here or in the history) whose translation the user wants to correct
 
     def __init__(self):
         super().__init__()
@@ -23,6 +24,7 @@ class SidebarWindow(QWidget):
 
         # History in a separate window
         self.history_window = HistoryWindow()
+        self.history_window.edit_requested.connect(self.edit_requested)
 
         # Line tracking for deduplication in the history
         self.confirmed = {}  # region -> (last confirmed line, speaker)
@@ -76,7 +78,7 @@ class SidebarWindow(QWidget):
         self.lbl_info.setVisible(False)
         root.addWidget(self.lbl_info)
 
-        # Warning when the capture cannot read the screen (followed game window closed or minimized)
+        # Warning when the capture cannot read the screen (tracked window closed or minimized)
         self.lbl_capture = QLabel("")
         self.lbl_capture.setObjectName("hint")
         self.lbl_capture.setStyleSheet(f"color: {ui_theme.WARN};")
@@ -207,14 +209,14 @@ class SidebarWindow(QWidget):
         self.clear_current_view()
 
     def set_capture_available(self, available, title=""):
-        """Warns in the panel while the followed game window cannot be captured; goes back to normal when it returns."""
+        """Warns in the panel when the tracked window cannot be captured and clears the warning when it returns."""
         self._capture = (available, title)
         self.lbl_capture.setVisible(not available)
         if available:
             self.set_paused(self.is_paused)  # puts the status pill back
         else:
-            self.lbl_capture.setText(tr("Game window “{title}” not found or minimized. Showing the last line.", title=title))
-            self._set_status("Game window not found", "paused")
+            self.lbl_capture.setText(tr("Window “{title}” not found or minimized. Showing the last line.", title=title))
+            self._set_status("Target window not found", "paused")
 
     def set_problem(self, message):
         """Shows (or, with an empty message, hides) the warning of a capture/recognition failure."""
@@ -229,10 +231,14 @@ class SidebarWindow(QWidget):
         """Shows which engine translated and how long it took; warns when the AI fell back to the backup engine."""
         self._last_info = info
         engine, ms = info.get('engine', ''), info.get('ms', 0)
+        engine = tr("AI server") if engine == "AI server" else engine
         if engine == 'cache':
             text, warn = tr("From cache · instant"), False
         elif info.get('limited'):
-            text, warn = tr("Groq limit reached · using {engine} · {ms} ms", engine=engine, ms=f"{ms:.0f}"), True
+            text = (tr("AI server limit reached · using {engine} · {ms} ms", engine=engine, ms=f"{ms:.0f}")
+                    if info.get('ai') == "AI server"
+                    else tr("Groq limit reached · using {engine} · {ms} ms", engine=engine, ms=f"{ms:.0f}"))
+            warn = True
         elif engine == 'failed':
             text, warn = tr("Translation unavailable: no connection or services are down"), True
         elif info.get('fallback'):
@@ -275,6 +281,7 @@ class SidebarWindow(QWidget):
 
         if not combined_orig and not combined_trans:
             return
+        parts = [(item['original'].strip(), (item.get('translation') or '').strip()) for item in dialogue_items if item.get('original')]
 
         is_preliminary = PLACEHOLDER in combined_trans
 
@@ -288,11 +295,13 @@ class SidebarWindow(QWidget):
         card = self.cards.get(region)
         if card is None:
             card = DialogueCard(speaker_name, combined_orig, combined_trans, tag=(region or "TEXT").upper())
+            card.edit_requested.connect(self.edit_requested)
+            card.set_content(speaker_name, combined_orig, combined_trans, animate=False, parts=parts)
             self.cards[region] = card
             self.content.addWidget(card)
             self.empty.setVisible(False)
         else:
-            card.set_content(speaker_name, combined_orig, combined_trans)
+            card.set_content(speaker_name, combined_orig, combined_trans, parts=parts)
 
         # Feeds the history only with finished translations
         if not is_preliminary:
@@ -307,13 +316,15 @@ class SidebarWindow(QWidget):
                 self.history_window.update_last_entry(
                     speaker=speaker_name or last_speaker,
                     original=combined_orig,
-                    translation=combined_trans
+                    translation=combined_trans,
+                    parts=parts
                 )
             else:
                 self.history_window.add_entry(
                     speaker=speaker_name,
                     original=combined_orig,
-                    translation=combined_trans
+                    translation=combined_trans,
+                    parts=parts
                 )
 
             self.confirmed[region] = (combined_orig, speaker_name)

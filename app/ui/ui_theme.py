@@ -467,6 +467,11 @@ def icon(name, color=TEXT, size=18):
         path.moveTo(3, 6); path.lineTo(3, 15); path.lineTo(17, 15); path.lineTo(17, 7.5)
         path.lineTo(9.5, 7.5); path.lineTo(8, 5.5); path.lineTo(4, 5.5); path.closeSubpath()
         p.drawPath(path)
+    elif name == "pencil":
+        path = QPainterPath()
+        path.moveTo(4, 16); path.lineTo(4.8, 12.6); path.lineTo(13, 4.4); path.lineTo(15.6, 7); path.lineTo(7.4, 15.2); path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(11.2, 6.2), QPointF(13.8, 8.8))
     elif name == "trash":
         p.drawLine(QPointF(4, 6), QPointF(16, 6))
         p.drawLine(QPointF(8, 6), QPointF(8, 4)); p.drawLine(QPointF(8, 4), QPointF(12, 4)); p.drawLine(QPointF(12, 4), QPointF(12, 6))
@@ -836,7 +841,10 @@ class DialogueCard(QFrame):
     """
     Line card (side panel and history): speaker, highlighted translation,
     gray original and a copy button. Shows an animated "Translating…" while the AI responds.
+    With `parts` set ([(original, translation)] of its lines), a second button asks to correct them.
     """
+    edit_requested = pyqtSignal(object)  # the card
+
     def __init__(self, speaker="", original="", translation="", timestamp=None, compact=False, parent=None, tag="TEXT"):
         super().__init__(parent)
         self.setObjectName("dialogue")
@@ -864,7 +872,11 @@ class DialogueCard(QFrame):
             header.addWidget(self.lbl_time)
         self.btn_copy = icon_button("copy", tr("Copy translation"), FAINT, 15)
         self.btn_copy.clicked.connect(self.copy_translation)
+        self.btn_edit = icon_button("pencil", tr("Correct the translation"), FAINT, 15)
+        self.btn_edit.clicked.connect(lambda: self.edit_requested.emit(self))
+        header.addWidget(self.btn_edit)
         header.addWidget(self.btn_copy)
+        self.parts = []
         root.addLayout(header)
 
         # Plain text: a "<Save>" on the screen is not an HTML tag to hide
@@ -904,7 +916,8 @@ class DialogueCard(QFrame):
 
         self.set_content(speaker, original, translation, animate=False)
 
-    def set_content(self, speaker, original, translation, animate=True):
+    def set_content(self, speaker, original, translation, animate=True, parts=None):
+        self.parts = list(parts or [])
         changed = translation != self.translation
         self.speaker, self.original, self.translation = speaker, original, translation
 
@@ -925,6 +938,7 @@ class DialogueCard(QFrame):
         set_flag(self, "loading", loading)
         set_flag(self.lbl_trans, "loading", loading)
         self.btn_copy.setVisible(not loading)
+        self.btn_edit.setVisible(bool(self.parts) and not loading)
         if loading:
             self._dots = 0
             self._tick_dots()
@@ -940,6 +954,7 @@ class DialogueCard(QFrame):
     def retranslate(self):
         """The interface language changed: updates the texts the card itself owns."""
         self.btn_copy.setToolTip(tr("Copy translation"))
+        self.btn_edit.setToolTip(tr("Correct the translation"))
         if self.lbl_orig.toolTip():
             self.lbl_orig.setToolTip(tr("Click a word to see its reading and meaning"))
 
@@ -975,6 +990,11 @@ class DialogueCard(QFrame):
     def _tick_dots(self):
         self._dots = (self._dots + 1) % 4
         self.lbl_trans.setText(tr("Translating") + "." * self._dots)
+
+    def apply_corrections(self, changes):
+        """Shows the corrected lines ({original: translation})."""
+        parts = [(original, changes.get(original, translation)) for original, translation in self.parts]
+        self.set_content(self.speaker, self.original, " ".join(t for _, t in parts), parts=parts)
 
     def copy_translation(self):
         if self.translation and not self._loading:

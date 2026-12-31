@@ -12,6 +12,7 @@ from PyQt6.QtCore import Qt, QTimer, QSize
 from core.capture import get_available_monitors
 from ui.hotkeys import GlobalHotkeys
 from core.dictionary import get_dictionary
+from ui.clipboard_worker import ClipboardWorker
 from ui.worker import WorkerThread
 from ui.sidebar import SidebarWindow
 from ui.overlay import OverlayWindow
@@ -23,12 +24,11 @@ from ui.ui_theme import icon, set_variant, TEXT, ON_ACCENT
 from core.logger_config import get_logger
 from ui.i18n import tr
 from core.paths import root_path
-from .workers import ModelInitWorker, UpdateCheck
+from .workers import ModelInitWorker, OCRPreload, UpdateCheck
 from .panels import PanelsMixin
 from .profiles import ProfilesMixin
 from .regions import RegionsMixin
 from .settings import SettingsMixin
-from .device import DeviceMixin
 from .tray import TrayMixin
 
 logger = get_logger("Launcher")
@@ -39,7 +39,7 @@ NAV_ICONS = ("play", "folder", "gear")
 load_dotenv(root_path(".env"))
 
 
-class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, DeviceMixin, TrayMixin, QMainWindow):
+class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, TrayMixin, QMainWindow):
     """
     Control Center and Main Launcher of OCR Translator.
     """
@@ -49,13 +49,14 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
         self.monitors = get_available_monitors()
         self.selected_roi = None
         self.custom_roi = None  # last custom main area (independent of the mode chosen right now)
+        self.text_rules = []  # cleaning rules of the profile
         self.extra_regions = []  # additional regions of the custom area
         self.profiles = {}
         self.active_profile = None
         self._last_foreground = ""
         self._fallback_active = False
         self.ocr_engine = None
-        self.current_engine_langs = (None, None, None)
+        self.current_engine_langs = (None, None)
 
         self.worker = None
         self.ui_window = None
@@ -63,11 +64,7 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
         self.batch_window = None
         self.batch_init_worker = None
         self.init_worker = None
-        self.gpu_probe = None
-        self.runtime_probe = None
-        self.gpus = None  # None = still querying; [] = no usable GPU
-        self.system_gpus = None
-        self.device_label = ""
+        self.ocr_preload = None
 
         self.is_running = False
         self.is_starting = False  # the engine is loading: the languages and the engine must not change meanwhile
@@ -299,7 +296,13 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
         self.move(frame.topLeft())
 
     def running_text(self):
-        return tr("Translating · {device}", device=self.device_label) if self.device_label else tr("Translating")
+        return tr("Translating")
+
+    def preload_ocr(self):
+        """Imports the OCR engine in the background, once."""
+        if self.ocr_preload is None:
+            self.ocr_preload = OCRPreload()
+            self.ocr_preload.start()
 
     def start_update_check(self):
         if self.update_check is not None or not self.chk_updates.isChecked():
@@ -350,7 +353,7 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
                 self.set_status(self.running_text(), "running")
 
     def on_capture_status(self, available, title):
-        """The followed game window went away (minimized or closed) or came back."""
+        """The tracked window went away (minimized or closed) or came back."""
         if isinstance(self.ui_window, SidebarWindow):
             self.ui_window.set_capture_available(available, title)
         elif not available:
@@ -361,10 +364,10 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
             else:
                 self.set_status(tr("Capture paused"), "paused")
             if self.tray and not self.isVisible():
-                self.notify(tr("Game window “{title}” found again: translation resumed.", title=title))
+                self.notify(tr("Window “{title}” found again: translation resumed.", title=title))
         else:
-            self.set_status(tr("Game window not found"), "paused")
-            logger.info(f"Capture waiting for the game window '{title}'.")
+            self.set_status(tr("Target window not found"), "paused")
+            logger.info(f"Capture waiting for the target window '{title}'.")
 
     def on_worker_health(self, kind, working, error):
         """Screen capture or text recognition keeps failing (or is working again)."""
@@ -438,11 +441,10 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
         self.set_inputs_enabled(False)
         self.btn_toggle_start.setEnabled(False)
 
-        device_pref = self.combo_device.currentData()
-        logger.info(f"Starting translation with languages: {source_lang} -> {target_lang} (processing: {device_pref})")
+        logger.info(f"Starting translation with languages: {source_lang} -> {target_lang}")
 
-        # Checks whether the engine is already loaded for these same languages and device
-        if self.ocr_engine and self.current_engine_langs == (source_lang, target_lang, device_pref):
+        # Checks whether the engine is already loaded for these same languages
+        if self.ocr_engine and self.current_engine_langs == (source_lang, target_lang):
             logger.info("Reusing the OCR engine that is already instantiated.")
             self.on_engine_ready(self.ocr_engine)
         else:
@@ -450,7 +452,7 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
             self.set_status(tr("Loading AI engines…"), "loading")
             self.progress_bar.setVisible(True)
 
-            self.init_worker = ModelInitWorker(source_lang, target_lang, device_pref)
+            self.init_worker = ModelInitWorker(source_lang, target_lang)
             self.init_worker.finished_signal.connect(self.on_engine_ready)
             self.init_worker.error_signal.connect(self.on_engine_error)
             self.init_worker.start()
@@ -459,27 +461,28 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
         self.is_starting = False
         self.ocr_engine = engine
         source_lang, target_lang = self.selected_langs()
-        self.current_engine_langs = (source_lang, target_lang, self.combo_device.currentData())
-        self.device_label = "GPU" if engine.device != "cpu" else "CPU"
+        self.current_engine_langs = (source_lang, target_lang)
         self.setup_word_dictionary(source_lang)
         self.progress_bar.setVisible(False)
 
         # Creates the display window
         mon = self.get_current_monitor()
-        is_sidebar = self.radio_sidebar.isChecked()
+        # Copied text has no place on the screen: it always goes to the panel
+        clipboard = self.radio_clipboard.isChecked()
+        is_sidebar = self.radio_sidebar.isChecked() or clipboard
 
         logger.info(f"Creating display interface: {'Sidebar' if is_sidebar else 'Overlay'}")
         if is_sidebar:
             self.ui_window = SidebarWindow()
             self.ui_window.pause_toggled.connect(self.on_sidebar_pause_toggled)
             self.ui_window.reload_requested.connect(self.force_reload)
+            self.ui_window.edit_requested.connect(self.on_correct_card)
             self.ui_window.set_shortcut_hints({
                 a: e.keySequence().toString(QKeySequence.SequenceFormat.NativeText)
                 for a, e in self.hotkey_edits.items()
             })
         else:
-            if not self.history_window:
-                self.history_window = HistoryWindow()
+            self.ensure_history_window()
             self.ui_window = OverlayWindow(mon, history_window=self.history_window)
 
         self.ui_window.show()
@@ -487,13 +490,17 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
         # Starts the capture and translation thread
         logger.info("Starting the continuous capture WorkerThread...")
         self.ocr_engine.set_glossary_file(self.config.get("glossary_file"))
-        # The engine may have been reused: applies the current context preference
+        # The engine may have been reused: applies the current preferences
         self.ocr_engine.context_lines = 3 if self.chk_context.isChecked() else 0
-        self.worker = WorkerThread(
-            self.build_capture_regions(),
-            self.ocr_engine,
-            debounce_ms=config_manager.load_config().get("debounce_ms", 200)
-        )
+        self.ocr_engine.apply_settings({**self.config, **self.collect_settings()})
+        if clipboard:
+            self.worker = ClipboardWorker(self.ocr_engine)
+        else:
+            self.worker = WorkerThread(
+                self.build_capture_regions(),
+                self.ocr_engine,
+                debounce_ms=config_manager.load_config().get("debounce_ms", 200)
+            )
         self.worker.update_signal.connect(self.ui_window.update_texts)
         self.worker.info_signal.connect(self.on_translation_info)
         self.worker.capture_status.connect(self.on_capture_status)
@@ -606,13 +613,18 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
         elif self.is_running:
             self.set_status(self.running_text(), "running")
 
+    def ensure_history_window(self):
+        if not self.history_window:
+            self.history_window = HistoryWindow()
+            self.history_window.edit_requested.connect(self.on_correct_card)
+        return self.history_window
+
     def open_history(self):
         logger.info("Opening the history window...")
         if self.ui_window and isinstance(self.ui_window, SidebarWindow):
             self.ui_window.open_history()
         else:
-            if not self.history_window:
-                self.history_window = HistoryWindow()
+            self.ensure_history_window()
             self.history_window.show()
             self.history_window.raise_()
             self.history_window.activateWindow()
@@ -630,20 +642,20 @@ class LauncherWindow(PanelsMixin, ProfilesMixin, RegionsMixin, SettingsMixin, De
         if source_lang == target_lang:
             on_error(tr("Choose a source language different from the target language."))
             return
-        device_pref = self.combo_device.currentData()
-        wanted = (source_lang, target_lang, device_pref)
+        wanted = (source_lang, target_lang)
 
         def ready(engine):
             self.ocr_engine = engine
             self.current_engine_langs = wanted
             engine.set_glossary_file(self.glossary_file)
             engine.context_lines = 3 if self.chk_context.isChecked() else 0
+            engine.apply_settings({**self.config, **self.collect_settings()})
             on_ready(engine)
 
         if self.ocr_engine and self.current_engine_langs == wanted:
             ready(self.ocr_engine)
             return
-        self.batch_init_worker = ModelInitWorker(source_lang, target_lang, device_pref)
+        self.batch_init_worker = ModelInitWorker(source_lang, target_lang)
         self.batch_init_worker.finished_signal.connect(ready)
         self.batch_init_worker.error_signal.connect(
             lambda err: on_error(tr("Could not load the AI engines:\n{err}", err=err)))

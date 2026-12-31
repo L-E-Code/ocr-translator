@@ -1,5 +1,3 @@
-easyocr
-manga-ocr
 opencv-python
 mss
 pillow
@@ -15,3 +13,8 @@ onnxruntime
 truststore
 pypdfium2
 pypdf>=6.0
+imageio-ffmpeg
+fugashi
+unidic-lite
+openvino-genai
+huggingface_hub

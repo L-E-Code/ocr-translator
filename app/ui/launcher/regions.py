@@ -1,4 +1,4 @@
-"""Monitor, capture regions and game window binding."""
+"""Monitor, capture regions and window tracking."""
 import os
 
 from PyQt6.QtCore import QTimer
@@ -17,7 +17,7 @@ logger = get_logger("Launcher")
 
 
 class RegionsMixin:
-    """Monitor, capture regions and game window binding."""
+    """Monitor, capture regions and window tracking."""
 
     def refresh_preview(self):
         """Takes a screenshot of the monitor for the preview; the launcher is made invisible for a moment."""
@@ -99,6 +99,8 @@ class RegionsMixin:
             self.raise_()
 
         if roi:
+            if self.custom_roi and self.custom_roi.get("role"):
+                roi["role"] = self.custom_roi["role"]  # another area, but still for the same thing
             self.custom_roi = roi
             self.selected_roi = roi
             save_custom_roi(roi)
@@ -166,10 +168,39 @@ class RegionsMixin:
         self.preview.set_regions(previews)
 
     # ------------------------------------------------------------------
-    # Capture regions and game window
+    # Capture regions and target window
     # ------------------------------------------------------------------
     def custom_region_list(self):
         return ([self.custom_roi] if self.custom_roi else []) + self.extra_regions
+
+    @staticmethod
+    def region_roles():
+        return {"dialogue": tr("Dialogue"), "speaker": tr("Speaker name"), "independent": tr("Independent")}
+
+    @staticmethod
+    def region_role(region, index):
+        """Unless one was chosen, the main region is dialogue and the others are independent."""
+        return region.get("role") or ("dialogue" if index == 0 else "independent")
+
+    def on_region_role(self):
+        row = self.list_regions.currentRow()
+        regions = self.custom_region_list()
+        if not 0 <= row < len(regions):
+            QMessageBox.information(self, tr("Region role"), tr("Select a region in the list first."))
+            return
+        roles = self.region_roles()
+        keys, labels = list(roles), list(roles.values())
+        chosen, ok = QInputDialog.getItem(
+            self, tr("Region role"),
+            tr("The name read in a \"Speaker name\" region tells the AI who says the lines of the \"Dialogue\" regions."),
+            labels, keys.index(self.region_role(regions[row], row)), False)
+        if not ok:
+            return
+        regions[row]["role"] = keys[labels.index(chosen)]
+        if row == 0:
+            save_custom_roi(self.custom_roi)
+        self.refresh_regions_list()
+        self.schedule_save()
 
     def refresh_regions_list(self):
         row = self.list_regions.currentRow()
@@ -178,7 +209,7 @@ class RegionsMixin:
             name = region.get("label") or (tr("Main") if i == 0 else tr("Region {n}", n=i + 1))
             bound = tr("  ·  attached to the window") if region.get("rel") else ""
             text = tr("{name}  ·  {w}×{h} px{bound}", name=name, w=region['width'], h=region['height'], bound=bound)
-            self.list_regions.addItem(QListWidgetItem(color_swatch(region_color(i)), f"{i + 1} · {text}"))
+            self.list_regions.addItem(QListWidgetItem(color_swatch(region_color(i)), f"{i + 1} · {text}  ·  {self.region_roles()[self.region_role(region, i)]}"))
         if 0 <= row < self.list_regions.count():
             self.list_regions.setCurrentRow(row)
         self.btn_remove_region.setEnabled(len(self.extra_regions) > 0)
@@ -252,14 +283,14 @@ class RegionsMixin:
         self.schedule_save()
 
     def apply_window_binding(self):
-        """Attaches the custom areas to the game window (relative positions) or detaches them (fixed positions)."""
+        """Attaches the custom areas to the target window (relative positions) or detaches them (fixed positions)."""
         regions = self.custom_region_list()
         if not regions:
             return
         title = self.edit_window.text().strip()
         want_track = self.chk_track.isChecked()
         if want_track and not title:
-            self.set_status(tr("Enter the game window in order to follow it"), "paused")
+            self.set_status(tr("Specify a target window to track it"), "paused")
             self._set_track_checked(False)
             want_track = False
 
@@ -269,7 +300,7 @@ class RegionsMixin:
             if want_track:
                 bound = region_to_window_relative(absolute, title)
                 if bound is None:
-                    self.set_status(tr("Window “{title}” not found: open the game and try again", title=title), "paused")
+                    self.set_status(tr("Window “{title}” not found. Open it and try again.", title=title), "paused")
                     self._set_track_checked(False)
                     return
                 updated.append(bound)

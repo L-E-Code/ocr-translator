@@ -1,5 +1,5 @@
 """
-Global hotkeys (work while the game is in the foreground) via the Windows RegisterHotKey API.
+Global hotkeys (work while another window is in the foreground) via the Windows RegisterHotKey API.
 The thread that owns the hotkeys runs its own message loop, and every triggered hotkey becomes a Qt signal.
 """
 import ctypes
@@ -31,7 +31,7 @@ _NAMED_KEYS = {
 def parse_hotkey(text):
     """
     Converts "Ctrl+Alt+P" into (modifiers, virtual key code). Returns None if the text is empty,
-    invalid or has no modifier at all (a bare key would take that key away from the game).
+    invalid or has no modifier at all (a bare key would intercept normal input in the active window).
     """
     if not text or not text.strip():
         return None

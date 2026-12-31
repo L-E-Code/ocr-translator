@@ -246,7 +246,12 @@ class PdfOverlay:
         else:
             self._writer.setPageSize(page_size)
             self._writer.setPageMargins(QMarginsF(0, 0, 0, 0))
-            self._writer.newPage()
+            if not self._writer.newPage():
+                raise RuntimeError("Could not start the PDF overlay page")
+        if not self._painter.isActive():
+            raise RuntimeError("Could not draw the PDF overlay page")
+        index = self.pages
+        self.pages += 1
         painter = self._painter
         if background is not None:
             h, w = background.shape[:2]
@@ -268,8 +273,7 @@ class PdfOverlay:
             painter.setPen(QColor(*p.block.color))
             layout.draw(painter, QPointF(p.x * UNITS, p.y * UNITS))
         self.layouts.append(placed)
-        self.pages += 1
-        return self.pages - 1
+        return index
 
     @staticmethod
     def picture_blocks(image, results, scale):

@@ -4,9 +4,11 @@ import math
 import copy
 import tempfile
 import time
+from core.ai_server import clean_url
 from core.languages import LANGUAGES as SUPPORTED_LANGUAGES
 from core.logger_config import get_logger
 from core.paths import root_path
+from core.text_rules import clean_rules
 
 logger = get_logger("Config")
 
@@ -23,23 +25,29 @@ DEFAULT_CONFIG = {
     "last_custom_roi": None,
     "display_mode": "sidebar",  # 'sidebar' or 'overlay'
     "source_lang": "ja",
-    "japanese_reader": "rapidocr",  # or "mangaocr" (needs PyTorch)
     "target_lang": "en",
     "minimize_on_start": True,
     "debounce_ms": 200,  # wait for the text to settle (50 = ultra fast, 400 = conservative)
-    "compute_device": "cpu",  # 'cpu', 'gpu' or 'auto' (GPU if available); only the MangaOCR reader uses it
     "overlay_opacity": 1.0,  # 0.3 a 1.0
     "overlay_text_color": "#f4f7fc",  # color of the translated text on the overlay
     "overlay_padding": 20,  # px between the text and the left/right edge of the card (top/bottom is proportional)
     "groq_models": None,  # e.g. ["llama-3.1-8b-instant"] for lower latency; None uses the default
     "extra_regions": [],  # additional capture regions (each one with a 'label'), besides last_custom_roi
-    "window_title": "",  # part of the game window title (follow the window and automatic profile)
-    "track_window": False,  # True: the custom areas follow the game window
+    "window_title": "",  # part of the target window title (for tracking and automatic profiles)
+    "track_window": False,  # True: the custom areas follow the target window
     "profiles": {},  # named profiles: {name: {PROFILE_KEYS key: value}}
     "active_profile": None,
     "auto_profile": True,  # switches profile on its own according to the active window
     "translation_context": 3,  # how many previous lines the AI receives as context (0 disables)
     "glossary_file": None,  # alternative glossary (file name at the root); comes from the active profile
+    "text_rules": [],  # cleaning of the text read: [{"find": regular expression, "replace": text}]; stored per profile
+    "input_source": "screen",  # 'screen' (OCR) or 'clipboard' (text copied by another program, such as a text hooker)
+    "ai_provider": "groq",  # 'groq' or 'server' (the user's own OpenAI-compatible server, below)
+    "ai_server_url": "",  # e.g. "http://localhost:1234/v1"; its key, if any, is in the Windows Credential Manager
+    "ai_server_model": "",
+    "ai_server_timeout": 30,  # seconds; a local model can be slow
+    "check_translations": True,  # asks the AI again when a number, a variable or a glossary term was lost
+    "reuse_similar_lines": True,  # a line that only differs in punctuation or spacing uses the saved translation
     "check_updates": True,  # looks for a newer release on GitHub when the app opens (only reads the version)
     "batch_output_dir": None,  # last output folder of "Translate files" (None = a 'translated' folder next to the files)
     "batch_export_txt": True,  # "Translate files": writes translations.txt
@@ -52,12 +60,15 @@ DEFAULT_CONFIG = {
     "batch_also_png": False,  # "Translate files": also a PNG per page next to a translated PDF or CBZ
     "batch_read_drawn_text": False,  # redraw style: also send each page to a vision model on Groq, which reads drawn text
     "batch_translate_pictures": False,  # "Translate files": also the text inside the pictures of PDF and Word files
+    "batch_audio_engine": "local",  # "Translate files": who transcribes audio, Whisper on this computer or on 'groq'
+    "batch_audio_video": True,  # "Translate files": audio becomes an MP4 with the subtitles
+    "batch_audio_srt": True,  # "Translate files": audio becomes an .srt file
     "batch_use_region": False,  # "Translate files": reads only the dialogue area chosen below
     "batch_region": None,  # [x, y, width, height] as fractions of the page, or None
     "batch_image_style": "redraw",  # 'redraw' (lettered over the original), 'card' (the overlay look) or 'strip' (band below)
     "ui_language": "en",  # interface language: 'en' or 'pt' (applied on the next start)
     "theme": "system",  # 'system', 'dark' or 'light' (applied on the next start)
-    "hotkeys": {  # global hotkeys (work while the game is in the foreground)
+    "hotkeys": {  # global hotkeys (work while another window is in the foreground)
         "pause": "Ctrl+Alt+P", "reload": "Ctrl+Alt+R", "toggle_ui": "Ctrl+Alt+H",
         "history": "Ctrl+Alt+J", "clear": "Ctrl+Alt+L",
     },
@@ -67,6 +78,7 @@ DEFAULT_CONFIG = {
 PROFILE_KEYS = (
     "monitor_index", "roi_mode", "last_custom_roi", "extra_regions", "window_title", "track_window",
     "source_lang", "target_lang", "display_mode", "overlay_opacity", "overlay_padding", "overlay_text_color", "debounce_ms",
+    "text_rules", "input_source",
     "glossary_file",  # optional, hand-edited: glossary file used only by this profile
 )
 
@@ -134,9 +146,11 @@ def _roi(v):
         out[key] = int(val) if usable else out[fallback]
     if isinstance(v.get("label"), str) and v["label"].strip():
         out["label"] = v["label"].strip()[:30]
+    if v.get("role") in ("dialogue", "speaker", "independent"):
+        out["role"] = v["role"]
     rel, title = v.get("rel"), v.get("window_title")
     if (isinstance(title, str) and title.strip() and isinstance(rel, list) and len(rel) == 4
-            and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in rel)):
+            and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in rel)):
         out["rel"] = [float(x) for x in rel]
         out["window_title"] = title.strip()
     return out
@@ -211,6 +225,15 @@ def _profiles(v):
         out[name.strip()[:40]] = clean
     return out
 
+def _text_rules(v):
+    rules = clean_rules(v)
+    return _INVALID if rules is None else rules
+
+def _server_url(v):
+    if v == "":
+        return ""
+    return (clean_url(v) if isinstance(v, str) else None) or _INVALID
+
 def _model_list(v):
     if v is None:
         return None
@@ -230,11 +253,9 @@ _VALIDATORS = {
     "last_custom_roi": _roi,
     "display_mode": _choice({"sidebar", "overlay"}),
     "source_lang": _choice(LANGUAGES),
-    "japanese_reader": _choice(("rapidocr", "mangaocr")),
     "target_lang": _choice(LANGUAGES),
     "minimize_on_start": _boolean,
     "debounce_ms": _int_range(50, 400),
-    "compute_device": _choice({"auto", "gpu", "cpu"}),
     "overlay_opacity": _float_range(0.3, 1.0),
     "overlay_padding": _int_range(0, 40),
     "overlay_text_color": _hex_color,
@@ -250,6 +271,14 @@ _VALIDATORS = {
     "glossary_file": _optional_text(200),
     "ui_language": _choice({"en", "pt"}),
     "theme": _choice({"system", "dark", "light"}),
+    "text_rules": _text_rules,
+    "input_source": _choice({"screen", "clipboard"}),
+    "ai_provider": _choice({"groq", "server"}),
+    "ai_server_url": _server_url,
+    "ai_server_model": _text(200),
+    "ai_server_timeout": _int_range(5, 120),
+    "check_translations": _boolean,
+    "reuse_similar_lines": _boolean,
     "check_updates": _boolean,
     "batch_output_dir": _optional_text(500),
     "batch_export_txt": _boolean,
@@ -263,10 +292,15 @@ _VALIDATORS = {
     "batch_also_png": _boolean,
     "batch_translate_pictures": _boolean,
     "batch_read_drawn_text": _boolean,
+    "batch_audio_engine": _choice({"local", "groq"}),
+    "batch_audio_video": _boolean,
+    "batch_audio_srt": _boolean,
     "batch_use_region": _boolean,
     "batch_region": _fraction_region,
 }
 
+
+_RETIRED_KEYS = ("japanese_reader", "compute_device")  # settings of readers that are gone
 
 def validate_config(config):
     """
@@ -276,6 +310,8 @@ def validate_config(config):
     fixed = []
     result = {}
     for key, value in config.items():
+        if key in _RETIRED_KEYS:
+            continue
         check = _VALIDATORS.get(key)
         if check is None:
             result[key] = value

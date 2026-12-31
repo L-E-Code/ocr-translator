@@ -28,7 +28,7 @@ def bgra_to_rgb(frame):
     return cv2.cvtColor(frame, cv2.COLOR_BGRA2RGB)
 
 # ----------------------------------------------------------------------
-# Windows (Win32): lets the capture area follow the game window
+# Windows (Win32): lets the capture area follow the target window
 # ----------------------------------------------------------------------
 _user32 = ctypes.windll.user32 if sys.platform == "win32" else None
 
@@ -107,7 +107,7 @@ def window_client_rect(hwnd):
 
 def region_to_window_relative(region, title_part):
     """
-    Converts an absolute screen region into proportions of the game window.
+    Converts an absolute screen region into proportions of the target window.
     Returns a copy of the region with 'window_title' and 'rel', or None if the window is not found.
     """
     rect = window_client_rect(find_window(title_part))

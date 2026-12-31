@@ -163,6 +163,42 @@ class OverlayWindow(QWidget):
                      for it in items]
         return card_render.build_scenes(items, self.width(), self.height(), self.pad_x)
 
+    def _pair_views(self, region, scenes):
+        """
+        The view of each scene: the one whose card is already there. Blocks come and go, and a card taken only by its
+        order in the list would cross the screen to cover another text.
+        """
+        views = {key[1]: view for key, view in self._region_views(region)}
+        if len(scenes) == 1 and set(views) <= {0}:
+            return [0]  # one dialogue box: its card adapts to each line
+        free = {i for i, v in views.items() if v.scene is not None}
+        pairs = []
+        for scene in scenes:
+            best, best_area = None, 0.0
+            for i in free:
+                common = views[i].scene.card.intersected(scene.card)
+                area = common.width() * common.height() if not common.isEmpty() else 0.0
+                if area > best_area:
+                    best, best_area = i, area
+            smaller = scene.card.width() * scene.card.height()
+            if best is not None:
+                card = views[best].scene.card
+                smaller = min(smaller, card.width() * card.height())
+            if best_area < 0.5 * smaller:
+                best = None
+            else:
+                free.discard(best)
+            pairs.append(best)
+        idle = [i for i, v in sorted(views.items()) if v.scene is None]
+        following = max(views, default=-1) + 1
+        for k, index in enumerate(pairs):
+            if index is None:
+                if idle:
+                    pairs[k] = idle.pop(0)
+                else:
+                    pairs[k], following = following, following + 1
+        return pairs
+
     def update_texts(self, new_texts):
         """
         Receives the list of translated items (preliminary or final) and updates the card of each region
@@ -179,11 +215,13 @@ class OverlayWindow(QWidget):
             for _, view in self._region_views(region):
                 view.clear_timer.stop()
             scenes = self._build_scenes(items)
-            for i, scene in enumerate(scenes):
-                self._apply_scene(self._view(region, i), scene)
+            shown = set()
+            for scene, index in zip(scenes, self._pair_views(region, scenes)):
+                shown.add(index)
+                self._apply_scene(self._view(region, index), scene)
             # Cards from an earlier reading that no longer have a block fade out
             for (_, index), view in self._region_views(region):
-                if index >= len(scenes) and view.scene is not None:
+                if index not in shown and view.scene is not None:
                     view.alpha_target = 0.0
             self._start_anim()
             self._record_to_history(region, items)
@@ -240,6 +278,7 @@ class OverlayWindow(QWidget):
 
         if not combined_orig or not combined_trans or PLACEHOLDER in combined_trans:
             return
+        parts = [(item['original'].strip(), (item.get('translation') or '').strip()) for item in dialogue_items if item.get('original')]
 
         last_original, last_speaker = self.confirmed.get(region, ("", ""))
         similarity = 0.0
@@ -251,13 +290,15 @@ class OverlayWindow(QWidget):
             self.history_window.update_last_entry(
                 speaker=speaker_name or last_speaker,
                 original=combined_orig,
-                translation=combined_trans
+                translation=combined_trans,
+                parts=parts
             )
         else:
             self.history_window.add_entry(
                 speaker=speaker_name,
                 original=combined_orig,
-                translation=combined_trans
+                translation=combined_trans,
+                parts=parts
             )
 
         self.confirmed[region] = (combined_orig, speaker_name)

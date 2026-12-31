@@ -7,6 +7,7 @@ from PyQt6.QtCore import QTimer
 
 from core.capture import get_roi_region
 from ui.sidebar import SidebarWindow
+from ui.ai_server_dialog import AIServerDialog
 from ui.key_manager import KeyManagerDialog, prompt_new_key
 from core import config_manager, secrets_store
 from ui.i18n import tr, ui_language, set_ui_language
@@ -21,9 +22,9 @@ class SettingsMixin:
 
     def _connect_autosave(self):
         """Saves the preferences whenever the user changes something (with a short delay for sliders)."""
-        for combo in (self.combo_monitors, self.combo_source, self.combo_target, self.combo_device):
+        for combo in (self.combo_monitors, self.combo_source, self.combo_target):
             combo.currentIndexChanged.connect(self.schedule_save)
-        for group in (self.roi_group, self.mode_group):
+        for group in (self.roi_group, self.mode_group, self.input_group):
             group.idClicked.connect(self.schedule_save)
         for slider in (self.slider_opacity, self.slider_padding, self.slider_debounce):
             slider.valueChanged.connect(self.schedule_save)
@@ -31,6 +32,8 @@ class SettingsMixin:
         self.chk_context.toggled.connect(self.schedule_save)
         self.chk_auto_profile.toggled.connect(self.schedule_save)
         self.chk_updates.toggled.connect(self.schedule_save)
+        self.chk_check.toggled.connect(self.schedule_save)
+        self.chk_reuse.toggled.connect(self.schedule_save)
         self.edit_window.editingFinished.connect(self.on_window_settings_changed)
         self.chk_track.toggled.connect(self.on_window_settings_changed)
         for edit in self.hotkey_edits.values():
@@ -70,7 +73,7 @@ class SettingsMixin:
             self._loading_settings = False
 
     def _apply_saved_config(self):
-        # Profiles, game window, regions and hotkeys
+        # Profiles, target window, regions and hotkeys
         self.profiles = self.config.setdefault("profiles", {})
         self.glossary_file = self.config.get("glossary_file")
         self.refresh_glossary_combo()
@@ -116,10 +119,7 @@ class SettingsMixin:
         self.show_text_color()
         self.update_overlay_options_visibility()
 
-        # Processing
-        idx = self.combo_device.findData(self.config.get("compute_device", "cpu"))
-        self.combo_device.setCurrentIndex(idx if idx >= 0 else 0)
-        self.setup_device_options()
+        self.preload_ocr()
 
         # Text wait and window
         try:
@@ -132,6 +132,16 @@ class SettingsMixin:
         self.chk_updates.setChecked(self.config.get("check_updates", True))
         self.chk_context.setChecked(self.config.get("translation_context", 3) > 0)
 
+        # Input, cleaning rules and AI
+        (self.radio_clipboard if self.config.get("input_source") == "clipboard" else self.radio_screen).setChecked(True)
+        self.update_input_source()
+        self.text_rules = copy.deepcopy(self.config.get("text_rules", []))
+        self.show_rules_count()
+        self.combo_ai.setCurrentIndex(max(0, self.combo_ai.findData(self.config.get("ai_provider", "groq"))))
+        self.chk_check.setChecked(self.config.get("check_translations", True))
+        self.chk_reuse.setChecked(self.config.get("reuse_similar_lines", True))
+        self.refresh_key_status()
+
         # ROI Mode
         roi_mode = self.config.get("roi_mode", "bottom_third")
         custom_roi = self.config.get("last_custom_roi")
@@ -140,7 +150,7 @@ class SettingsMixin:
         self.custom_roi = copy.deepcopy(custom_roi)
         is_custom_valid = False
         if custom_roi and custom_roi.get("rel"):
-            is_custom_valid = True  # attached to the game window: the position is recomputed on every capture
+            is_custom_valid = True  # attached to the target window: the position is recomputed on every capture
         elif custom_roi and current_mon:
             mon_left = current_mon['left']
             mon_top = current_mon['top']
@@ -194,12 +204,16 @@ class SettingsMixin:
             "overlay_padding": self.slider_padding.value(),
             "overlay_text_color": self.text_color_hex,
             "debounce_ms": self.slider_debounce.value(),
-            "compute_device": self.combo_device.currentData(),
             "last_custom_roi": self.custom_roi,
             "extra_regions": self.extra_regions,
             "window_title": self.edit_window.text().strip(),
             "track_window": self.chk_track.isChecked(),
             "glossary_file": self.glossary_file,
+            "text_rules": self.text_rules,
+            "input_source": "clipboard" if self.radio_clipboard.isChecked() else "screen",
+            "ai_provider": self.combo_ai.currentData(),
+            "check_translations": self.chk_check.isChecked(),
+            "reuse_similar_lines": self.chk_reuse.isChecked(),
             "auto_profile": self.chk_auto_profile.isChecked(),
             "check_updates": self.chk_updates.isChecked(),
             "translation_context": 3 if self.chk_context.isChecked() else 0,
@@ -221,13 +235,14 @@ class SettingsMixin:
     def set_inputs_enabled(self, enabled):
         """Locks the settings fields while running."""
         for w in (
-            self.combo_monitors, self.combo_source, self.combo_target, self.combo_device,
+            self.combo_monitors, self.combo_source, self.combo_target,
             self.radio_third, self.radio_half, self.radio_full, self.radio_custom,
             self.radio_sidebar, self.radio_overlay,
             self.slider_opacity,
             self.slider_padding, self.btn_text_color, self.btn_text_color_reset, self.slider_debounce, self.btn_select_roi, self.btn_restore, self.chk_context,
             self.combo_profile, self.btn_profile_new, self.btn_profile_more, self.chk_auto_profile,
-            self.combo_glossary, self.btn_glossary_new,
+            self.combo_glossary, self.btn_glossary_new, self.btn_rules, self.radio_screen, self.radio_clipboard,
+            self.combo_ai, self.btn_ai_server, self.chk_check, self.chk_reuse,
             self.edit_window, self.btn_pick_window, self.chk_track, self.btn_add_region, self.btn_remove_region,
             *self.hotkey_edits.values(),
         ):
@@ -319,6 +334,17 @@ class SettingsMixin:
     # Groq key and updates
     # ------------------------------------------------------------------
     def refresh_key_status(self):
+        server = self.config.get("ai_provider") == "server"
+        url, model = self.config.get("ai_server_url", ""), self.config.get("ai_server_model", "")
+        if hasattr(self, "lbl_ai_server"):  # (this row is built before the settings page)
+            self.lbl_ai_server.setText(f"{model} · {url}" if url and model else tr("No AI server configured yet."))
+        self.lbl_key.setText(tr("AI server") if server else tr("AI key (Groq)"))
+        self.btn_key_set.setVisible(not server)
+        self.btn_key_manage.setVisible(not server)
+        if server:
+            self.lbl_key_status.setText(tr("{model} at {url} (changed in Settings)", model=model, url=url) if url and model
+                                        else tr("Not configured: using the free translators (lower quality)"))
+            return
         source = secrets_store.groq_key_source()
         count = len(secrets_store.groq_keys())
         if source == secrets_store.SOURCE_STORE:
@@ -337,6 +363,32 @@ class SettingsMixin:
         engine = self.ocr_engine
         if engine is not None:
             engine.translator.refresh_groq_client()
+
+    def on_ai_provider_chosen(self, _index):
+        provider = self.combo_ai.currentData()
+        if provider == "server" and not (self.config.get("ai_server_url") and self.config.get("ai_server_model")):
+            if not self.on_configure_ai_server():
+                provider = "groq"
+        self.config["ai_provider"] = provider
+        self.combo_ai.setCurrentIndex(self.combo_ai.findData(provider))
+        self.refresh_key_status()
+        self.save_current_settings()
+
+    def on_configure_ai_server(self):
+        """Opens the window of the AI server; True if it was saved."""
+        dialog = AIServerDialog(self.config.get("ai_server_url", ""), self.config.get("ai_server_model", ""),
+                                self.config.get("ai_server_timeout", 30), self)
+        if not dialog.exec():
+            return False
+        chosen = {"ai_server_url": dialog.url, "ai_server_model": dialog.model, "ai_server_timeout": dialog.timeout}
+        self.config.update(chosen)
+        config_manager.save_config(chosen)
+        self.refresh_key_status()
+        self._apply_key_to_engine()  # (the address and the model are applied when the translation starts)
+        return True
+
+    def update_input_source(self, *_):
+        self.lbl_clipboard.setVisible(self.radio_clipboard.isChecked())
 
     def on_set_key(self):
         if not prompt_new_key(self):

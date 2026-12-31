@@ -1,13 +1,14 @@
 import abc
+import copy
 import os
+import difflib
 import re
 import time
-import logging
 import threading
 import hashlib
 import unicodedata
-from collections import OrderedDict, deque
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from difflib import SequenceMatcher
 from PIL import Image
 import cv2
@@ -15,17 +16,18 @@ import numpy as np
 from dotenv import load_dotenv
 from deep_translator import MyMemoryTranslator, GoogleTranslator
 from core.translation_cache import PersistentTranslationCache
-from core.device import load_torch, resolve_device
 from core.glossary import Glossary
 from core.circuit_breaker import CircuitBreaker
-from core import secrets_store
+from core import ai_server, secrets_store
+from core.text_rules import TextRules
+from core.translation_check import find_problems
 from core.paths import root_path
-from core.languages import language, language_code, easyocr_languages, rapidocr_language, has_script, joins_with_space
+from core.languages import language, language_code, rapidocr_language, has_script, joins_with_space
 from core.reading_modes import MODE_DIALOGUE, MODE_DOCUMENT, MODE_REDRAW
 from core.redraw_layout import redraw_blocks
 from core.name_memory import NameMemory
 from core.placeholders import FAILED, LOADING, is_placeholder
-from core.ssl_fallback import with_certificate_fallback, rapidocr_certificate_fallback
+from core.ssl_fallback import rapidocr_certificate_fallback
 
 load_dotenv(root_path(".env"))
 
@@ -33,7 +35,6 @@ from core.logger_config import get_logger
 logger = get_logger("OCR")
 
 # Hide internal warnings
-logging.getLogger("easyocr").setLevel(logging.ERROR)
 
 
 def compute_text_similarity(text1, text2):
@@ -52,6 +53,25 @@ def compute_text_similarity(text1, text2):
         return 1.0
     return SequenceMatcher(None, t1, t2).ratio()
 
+def is_same_reading(new, old):
+    """
+    True if `new` is the text `old` read again, give or take a character the OCR wavers on. A longer text is a new one (it
+    is still being typed: the last letters must not be lost), and so is one with other numbers.
+    """
+    a, b = (re.sub(r'[\s\W_]+', '', text or '') for text in (new, old))
+    if not a or not b:
+        return (new or '').strip() == (old or '').strip()
+    if a == b:
+        return True
+    if len(a) > len(b) or re.findall(r'\d+', a) != re.findall(r'\d+', b):
+        return False
+    return SequenceMatcher(None, a, b).ratio() >= 0.85
+
+def box_rect(box):
+    """(x1, y1, x2, y2) of a box given as points."""
+    xs, ys = [pt[0] for pt in box], [pt[1] for pt in box]
+    return min(xs), min(ys), max(xs), max(ys)
+
 def contains_japanese(text):
     """
     Checks whether the text contains Japanese characters (Hiragana, Katakana or Kanji).
@@ -62,7 +82,7 @@ def contains_japanese(text):
 # kana is never one
 _WORD_CHAR = r'[㐀-鿿가-힯]'
 
-# Characters that a game draws as a line or an icon (一 is also the long-vowel mark): never a word on their own
+# Characters drawn as a line or an icon on screen (一 is also the long-vowel mark): never a word on their own
 _NOT_A_WORD = '一丨ー'
 
 def is_single_word_char(text, source_lang):
@@ -87,7 +107,7 @@ UPSCALE_MAX_HEIGHT = 200
 
 def preprocess_for_ocr(image, keep_colour=False):
     """
-    Applies computer vision to text boxes, dialogues and titles on screen (for interfaces, documents and games):
+    Applies computer vision to text boxes, dialogues and titles on screen:
     - 2.0x upscale (cubic interpolation) only when the region is small (height < UPSCALE_MAX_HEIGHT);
       captures that are already sharp/large keep their native resolution
     - Converts to sharp grayscale without creating destructive blur, unless `keep_colour` (then the RGB image is
@@ -129,7 +149,7 @@ def clean_character_name(text):
 
 def clean_ocr_punctuation(text):
     """
-    Sanitizes punctuation and corrupted characters common in stylized on-screen fonts and visual media (including games):
+    Sanitizes punctuation and corrupted characters common in stylized on-screen fonts and visual media:
     - Normalizes opening quotes and the fusion of '「' with 'い' (e.g. 『っしゃ / っしゃ -> 「いらっしゃ)
     - Converts '@' or '＠' in dialogues to '！'
     - Fixes classic katakana and kanji confusions
@@ -161,7 +181,7 @@ def clean_ocr_punctuation(text):
     # 5. Fixes katakana with crossed strokes
     text = re.sub(r'オスス[次女・]', 'オススメ', text)
     
-    # 6. Frequent vocabulary in interfaces and menus (看板 = menu board/sign)
+    # 6. Frequent vocabulary in interfaces and menus (看板 = sign)
     text = re.sub(r'(^|\s)[包母ほ]ちら', r'\1こちら', text)
     text = re.sub(r'看[楓根]', '看板', text)
 
@@ -185,7 +205,7 @@ def clean_ocr_punctuation(text):
 
 # ==========================================
 # 1. HYBRID ARCHITECTURE (STRATEGY PATTERN)
-#           EasyOCR + MangaOCR
+#           RapidOCR
 # ==========================================
 
 class BaseOCREngine(abc.ABC):
@@ -205,7 +225,7 @@ HUD_KEYWORDS = {
 
 def is_hud_element(text):
     """
-    Identifies whether an isolated text is an interface/HUD button of an application or game.
+    Identifies whether isolated text is an interface button or another on-screen control.
     """
     cleaned = re.sub(r'[\s\W_]+', '', text).lower()
     return cleaned in HUD_KEYWORDS
@@ -393,20 +413,6 @@ def document_blocks(items, h_ref, page_w, scale, offset_x, offset_y, sep=" "):
         results.append((box, sep.join(d['txt'] for d in lines), score, False))
     return results
 
-def require_torch():
-    """
-    PyTorch, imported on first use: only the MangaOCR reader (and EasyOCR) needs it, and everything else has to work
-    even on a computer where it cannot be loaded.
-    """
-    try:
-        return load_torch()
-    except (ImportError, OSError) as error:
-        raise RuntimeError(
-            "Could not load PyTorch, which the MangaOCR reader needs. Windows may be blocking one of its files (Smart "
-            'App Control or another application control policy). The default Japanese reader does not use it: set '
-            f'"japanese_reader" to "rapidocr" in config.json. ({error})'
-        ) from error
-
 def detector_boxes(raw_res, scale, offset_x, offset_y):
     """Every line the detector found, read or not, in page pixels: a vision model can be asked about the unread ones."""
     boxes = []
@@ -418,108 +424,15 @@ def detector_boxes(raw_res, scale, offset_x, offset_y):
     return boxes
 
 
-def _cpu_sequence_model(inner, device):
-    """Wraps the recognizer's BiLSTM so it runs on the CPU and hands the result back to the GPU."""
-    torch = require_torch()
-
-    class _CPUSequenceModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.inner = inner.to('cpu')
-            self.device = device
-
-        def forward(self, x):
-            return self.inner(x.float().cpu()).to(self.device, x.dtype)
-
-    return _CPUSequenceModel()
-
-def try_cpu_lstm(reader):
+class StructuredOCREngine(BaseOCREngine):
     """
-    EasyOCR reads one box at a time, and on some GPUs (Intel XPU) its small LSTM is much slower than on the processor
-    (about 45% of the recognition time in tests). Moves it to the CPU only if that is clearly faster on this machine
-    and reads the same text on a test image.
+    What to do with the lines a reader found (`_read_raw`): the filters, the speaker name and the grouping in blocks.
     """
-    model = getattr(reader, 'recognizer', None)
-    seq = getattr(model, 'SequenceModeling', None)
-    if seq is None:
-        return
-    probe = np.zeros((64, 900), dtype=np.uint8)
-    cv2.putText(probe, "HELLO WORLD 123 TEST", (10, 45), cv2.FONT_HERSHEY_SIMPLEX, 1.4, 255, 3)
-    boxes = [[0, 900, 0, 64], [0, 450, 0, 64], [0, 200, 0, 64]]
+    KEEP_COLOUR = False  # the reader gets the image in colour, not in shades of gray (see `preprocess_for_ocr`)
 
-    def timed():
-        reader.recognize(probe, horizontal_list=boxes, free_list=[], batch_size=1)  # compiles the shapes first
-        t0 = time.perf_counter()
-        for _ in range(3):
-            out = reader.recognize(probe, horizontal_list=boxes, free_list=[], batch_size=1)
-        return time.perf_counter() - t0, [r[1] for r in out]
-
-    try:
-        gpu_time, expected = timed()
-        model.SequenceModeling = _cpu_sequence_model(seq, reader.device)
-        cpu_time, got = timed()
-        if got != expected:
-            raise RuntimeError("CPU LSTM reads differently")
-        if cpu_time > 0.85 * gpu_time:
-            raise RuntimeError(f"not faster ({cpu_time * 1000:.0f} vs {gpu_time * 1000:.0f} ms)")
-        logger.info(f"EasyOCR recognizer LSTM running on the CPU ({gpu_time / cpu_time:.1f}x faster recognition).")
-    except Exception as e:
-        logger.info(f"EasyOCR recognizer LSTM kept on '{reader.device}' ({e}).")
-        model.SequenceModeling = seq.to(reader.device)
-
-def create_easyocr_reader(langs, device):
-    """
-    Creates the EasyOCR reader on the requested device ('cpu', 'cuda', 'xpu', 'mps').
-    Runs a warm-up read to validate the GPU; if it fails, falls back to the CPU.
-    Returns (reader, effective_device).
-    """
-    torch = require_torch()
-    import easyocr
-    if device != 'cpu':
-        try:
-            reader = with_certificate_fallback(easyocr.Reader, langs, gpu=device)
-            # EasyOCR wraps the models in DataParallel, which only knows how to split batches between
-            # CUDA GPUs; with a single device it is enough to use the inner module
-            for attr in ('detector', 'recognizer'):
-                model = getattr(reader, attr, None)
-                if isinstance(model, torch.nn.DataParallel):
-                    setattr(reader, attr, model.module)
-            reader.readtext(np.zeros((64, 256, 3), dtype=np.uint8))
-            try_cpu_lstm(reader)
-            return reader, device
-        except Exception as e:
-            logger.warning(f"EasyOCR did not work on '{device}' ({e}). Using the CPU.")
-    return with_certificate_fallback(easyocr.Reader, langs, gpu=False), 'cpu'
-
-class EasyOCREngine(BaseOCREngine):
-    """
-    Default engine for common/Latin-alphabet languages.
-    """
-    # Reads the grayscale image (see `preprocess_for_ocr`)
-    KEEP_COLOUR = False
-
-    def __init__(self, lang='ja', device='cpu'):
-        logger.info("Loading EasyOCR...")
-        langs = ['ja', 'en'] if lang == 'ja' else easyocr_languages(lang)
-        self.reader, self.device = create_easyocr_reader(langs, device)
-        self.lang = lang
-        logger.info("EasyOCR engine loaded successfully!")
-
-    def warm_up(self):
-        self.reader.readtext(np.zeros((64, 256, 3), dtype=np.uint8))
-
+    @abc.abstractmethod
     def _read_raw(self, processed_img):
         """Reads the preprocessed image: a list of (box, text, score), with the box as four [x, y] points."""
-        return self.reader.readtext(
-            processed_img,
-            paragraph=False,
-            contrast_ths=0.1,
-            adjust_contrast=0.5,
-            link_threshold=0.4,
-            low_text=0.4,
-            text_threshold=0.7,
-            mag_ratio=1.2
-        )
 
     def extract_text_boxes(self, image_np, offset_x=0, offset_y=0, mode=MODE_DIALOGUE):
         if image_np is None or image_np.size == 0:
@@ -528,6 +441,7 @@ class EasyOCREngine(BaseOCREngine):
         img_h, img_w = image_np.shape[:2]
         processed_img, scale = preprocess_for_ocr(image_np, keep_colour=self.KEEP_COLOUR)
         
+        full_screen = self._full_screen = mode == MODE_DIALOGUE and is_full_screen(img_w, img_h)
         raw_res = self._read_raw(processed_img)
         self.last_boxes = detector_boxes(raw_res, scale, offset_x, offset_y) if mode == MODE_REDRAW else []
         
@@ -585,7 +499,7 @@ class EasyOCREngine(BaseOCREngine):
         # Scale filter: discards texts that are less than 55% of the main font height (a page keeps its footnotes)
         document = mode == MODE_DOCUMENT
         if h_ref > 8.0:
-            min_height = DOCUMENT_MIN_HEIGHT if document else 0.55
+            min_height = DOCUMENT_MIN_HEIGHT if document or full_screen else 0.55
             parsed_items = [it for it in parsed_items if it['h'] >= (min_height * h_ref)]
 
         # Document mode: every block of the page, in reading order, no speaker
@@ -595,6 +509,10 @@ class EasyOCREngine(BaseOCREngine):
             
         if not parsed_items:
             return []
+
+        # A whole screen has text in several places and no fixed spot for a speaker: every block is kept, each in its place
+        if full_screen:
+            return self._screen_blocks(parsed_items, offset_x, offset_y)
             
         # 3. Adaptive Separation: Speaker Name/Title vs Main Text
         name_candidates = []
@@ -635,13 +553,7 @@ class EasyOCREngine(BaseOCREngine):
         if dialogue_candidates:
             clustered_dialogue = cluster_dialogue_lines(dialogue_candidates, h_ref)
             
-            # Sorts dialogue in natural reading order: line by line (quantized Y), left to right (X)
-            def get_sort_key(d):
-                row_h = max(12.0, 0.6 * h_ref)
-                line_row = round(d['y1'] / row_h)
-                return (line_row, d['x1'])
-
-            clustered_dialogue = sorted(clustered_dialogue, key=get_sort_key)
+            clustered_dialogue = order_dialogue_items(clustered_dialogue, h_ref)
             joined_txt = " ".join([d['txt'] for d in clustered_dialogue])
             
             if self.lang == 'ja':
@@ -664,6 +576,49 @@ class EasyOCREngine(BaseOCREngine):
             results.append((d_box, joined_txt, block_score, False))
             
         return results
+
+    def _screen_blocks(self, items, offset_x, offset_y):
+        for it in items:
+            it['vertical'] = is_vertical_box(it['w'], it['h'])
+        spaced = joins_with_space(self.lang)
+        results = []
+        for block, _ in group_dialogue_blocks(items, True, SENTENCE_END + '.…' if spaced else SENTENCE_END):
+            block = order_dialogue_items(block, calculate_dominant_font_height(block))
+            text = (" " if spaced else "").join(d['txt'] for d in block)
+            x1, y1 = min(d['x1'] for d in block) + offset_x, min(d['y1'] for d in block) + offset_y
+            x2, y2 = max(d['x2'] for d in block) + offset_x, max(d['y2'] for d in block) + offset_y
+            weight = sum(max(1, len(d['txt'])) for d in block)
+            score = sum(float(d['score']) * max(1, len(d['txt'])) for d in block) / weight
+            results.append(([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], text, score, False))
+        return results
+
+# Distance between two letters, in heights of their box, from which they belong to two labels that the detector boxed
+# together. Measured on real screens: 1.8 or more between labels, 1.5 at most inside a sentence (a letter the reading missed)
+LABEL_GAP = 1.7
+SENTENCE_GAP = 2.2  # the same for a long line, which is hardly ever a pair of labels
+SENTENCE_CHARS = 10
+_PAUSE = '。、，．,.!！?？…・♪♥～〜ー-－―'
+
+def split_labels(chars, width, height):
+    """
+    Splits a row the detector boxed as one although it holds several labels ("On      Off"), by the empty space between
+    letters. `chars` are (letter, x of its centre) from left to right; returns [(text, x1, x2)]. After a comma or a
+    note a wide space is normal, so nothing is split there.
+    """
+    if len(chars) < 3:
+        return [("".join(c for c, _ in chars), 0, width)]
+    # A dash alone in the middle of a wide space is the background, not a letter
+    chars = [c for i, c in enumerate(chars)
+             if not (0 < i < len(chars) - 1 and c[0] in '-－ー―・' and chars[i + 1][1] - chars[i - 1][1] > LABEL_GAP * height)]
+    limit = (SENTENCE_GAP if len(chars) >= SENTENCE_CHARS else LABEL_GAP) * height
+    cuts = [i for i in range(1, len(chars)) if chars[i][1] - chars[i - 1][1] > limit
+            and chars[i - 1][0] not in _PAUSE and chars[i][0] not in _PAUSE]
+    parts = []
+    for start, end in zip([0] + cuts, cuts + [len(chars)]):
+        x1 = 0 if start == 0 else max(0, chars[start][1] - 0.6 * height)
+        x2 = width if end == len(chars) else min(width, chars[end - 1][1] + 0.6 * height)
+        parts.append(("".join(c for c, _ in chars[start:end]), int(x1), int(x2)))
+    return parts
 
 def merge_row_fragments(items, max_gap=1.5, sep=""):
     """
@@ -717,18 +672,44 @@ def merge_row_fragments(items, max_gap=1.5, sep=""):
         result.append(([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], sep.join(p[1] for p in group), score))
     return result
 
-class RapidOCREngine(EasyOCREngine):
+def reuse_recognizer_memory(reader):
     """
-    Engine for the languages that RapidOCR (PaddleOCR models on ONNX Runtime) reads better than EasyOCR, currently
-    Chinese (Simplified and Traditional), Korean and the Latin-script languages (English, Portuguese, Spanish). Only the
-    reading changes: the filters, the speaker-name split and the grouping of the dialogue are the ones of
-    `EasyOCREngine`. It runs on the CPU; the models (about 20 to 30 MB per language, detector included) are downloaded
-    on the first use into `models/rapidocr` next to the program.
+    Lets the recognizer of a RapidOCR reader keep its working memory between readings. RapidOCR turns that off, and then
+    every line of a width not seen before (nearly every new line) took 2 to 5 times longer, with the same result.
+    The detector is left as it is: there it would hold hundreds of MB after a large page. The recognizer is only built on
+    the first reading, and RapidOCR has no setting per model, so the option is changed just while it is built.
+    """
+    try:
+        build, options = reader._load_rec_model, reader.cfg.EngineConfig.onnxruntime
+        options.enable_cpu_mem_arena
+    except AttributeError:
+        logger.warning("This version of RapidOCR does not allow reusing the memory: reading will be slower.")
+        return
+
+    def load():
+        if reader.text_rec is not None:
+            return build()
+        before = options.enable_cpu_mem_arena
+        options.enable_cpu_mem_arena = True
+        try:
+            return build()
+        finally:
+            options.enable_cpu_mem_arena = before
+
+    reader._load_rec_model = load
+
+
+class RapidOCREngine(StructuredOCREngine):
+    """
+    RapidOCR (PaddleOCR models on ONNX Runtime): Chinese (Simplified and Traditional), Korean and the Latin-script
+    languages (English, Portuguese, Spanish). It runs on the CPU; the models (about 20 to 30 MB per language, detector
+    included) are downloaded on the first use into `models/rapidocr` next to the program.
     """
     # The PaddleOCR models are trained on colour images and read text that grayscale would erase
     KEEP_COLOUR = True
+    _full_screen = False  # what is being read is a whole screen, not a dialogue box
 
-    def __init__(self, lang='zh-cn', device='cpu', latest=False):
+    def __init__(self, lang='zh-cn', latest=False):
         """`latest` reads with the multilingual PP-OCRv6 model instead of the model of the language."""
         logger.info("Loading RapidOCR...")
         from rapidocr import RapidOCR, LangRec, OCRVersion, ModelType
@@ -743,13 +724,15 @@ class RapidOCREngine(EasyOCREngine):
                 # was missed and long lines came out in overlapping pieces. Now images are only shrunk, if huge
                 "Det.limit_type": "max",
                 "Det.limit_side_len": 1920,
-                "Global.use_cls": False,  # text is never upside down on a game screen
+                # Read together, the lines are stretched to the width of the longest one: slower, and with more errors
+                "Rec.rec_batch_num": 1,
+                "Global.use_cls": False,  # skip orientation classification: text on screen is upright
                 "Global.model_root_dir": root_path("models", "rapidocr"),
                 "Global.log_level": "warning",
             })
         except Exception as error:
             raise self._explain_download_error(error, lang)
-        self.device = 'cpu'
+        reuse_recognizer_memory(self.reader)
         self.lang = lang
         logger.info("RapidOCR engine loaded successfully!")
 
@@ -786,30 +769,9 @@ class RapidOCREngine(EasyOCREngine):
             return []
         return merge_row_fragments([(np.asarray(box).tolist(), text, float(score))
                                     for box, text, score in zip(result.boxes, result.txts, result.scores)],
+                                   # (on a whole screen, pieces further apart are the options of a menu)
+                                   max_gap=0.8 if self._full_screen else 1.5,
                                    sep=" " if joins_with_space(self.lang) else "")
-
-def stitch_ocr_chunks(texts):
-    """
-    Stitches together pieces of Japanese text read with overlap (sliding window).
-    """
-    if not texts:
-        return ''
-    result = texts[0]
-    for nxt in texts[1:]:
-        if not nxt:
-            continue
-        sm = SequenceMatcher(None, result, nxt)
-        match = sm.find_longest_match(max(0, len(result) - 15), len(result), 0, min(15, len(nxt)))
-        # The window overlap is small: only stitches if the repeated piece is
-        # at the end of the previous text and at the start of the next (otherwise a repeated "だったり" in
-        # another part of the sentence would erase the middle of it)
-        at_tail = len(result) - (match.a + match.size) <= 2
-        at_head = match.b <= 2
-        if match.size >= 2 and at_tail and at_head:
-            result = result[:match.a] + nxt[match.b:]
-        else:
-            result += nxt
-    return result
 
 # Boxes much taller than wide are vertical text columns (tate-gaki)
 VERTICAL_RATIO = 1.8
@@ -826,8 +788,16 @@ def order_dialogue_items(items, h_ref):
     if vertical and len(vertical) * 2 > len(items):
         col_w = max(12.0, 0.6 * float(np.median([d['w'] for d in vertical])))
         return sorted(items, key=lambda d: (-round(((d['x1'] + d['x2']) / 2) / col_w), d['y1']))
-    row_h = max(12.0, 0.6 * h_ref) if h_ref > 0 else 20.0
-    return sorted(items, key=lambda d: (round(d['y1'] / row_h), d['x1']))
+    # Pieces whose centres are at about the same height are one row (a fixed grid could split a row in two)
+    tolerance = max(6.0, 0.5 * h_ref) if h_ref > 0 else 10.0
+    rows = []
+    for d in sorted(items, key=lambda d: d['y1'] + d['y2']):
+        centre = (d['y1'] + d['y2']) / 2
+        if rows and centre - rows[-1][0] <= tolerance:
+            rows[-1][1].append(d)
+        else:
+            rows.append((centre, [d]))
+    return [d for _, row in rows for d in sorted(row, key=lambda d: d['x1'])]
 
 SENTENCE_END = '。！？!?」』'
 # Dots, ellipses and commas that stylized fonts make the OCR append to short labels
@@ -839,7 +809,38 @@ MENU_MIN_LINES = 4
 # Regions at least this large (px) are a whole screen: speaker names only exist in dialogue boxes
 FULL_SCREEN_MIN_SIZE = (900, 600)
 
-def group_dialogue_blocks(items, full_screen=False):
+def is_full_screen(width, height):
+    """True for a capture as large as a whole screen: menus and labels everywhere, not one dialogue box."""
+    return width >= FULL_SCREEN_MIN_SIZE[0] and height >= FULL_SCREEN_MIN_SIZE[1]
+
+def _continues(a, b):
+    """
+    True if two horizontal lines of a whole screen belong to one block: letters of about the same size and either one
+    right under the other, sharing an edge or the centre, or side by side with no more than a character between them.
+    """
+    small, big = sorted((a['h'], b['h']))
+    if big > 1.45 * small:
+        return False
+    gap_x = max(a['x1'], b['x1']) - min(a['x2'], b['x2'])  # negative when they overlap
+    gap_y = max(a['y1'], b['y1']) - min(a['y2'], b['y2'])
+    if -gap_y >= 0.6 * small:  # one row
+        return gap_x <= 0.7 * small
+    aligned = min(abs(a['x1'] - b['x1']), abs(a['x2'] - b['x2']), abs((a['x1'] + a['x2']) - (b['x1'] + b['x2'])) / 2)
+    return gap_y <= 0.8 * small and -gap_x >= 0.5 * min(a['w'], b['w']) and aligned <= 1.5 * small
+
+def split_options(lines, sentence_end):
+    """
+    Separates the options under a message ("Skip the puzzle?" / "Skip" / "Do not skip"): the short lines after the last
+    one that ends a sentence. Returns (message lines, option lines).
+    """
+    last = max(i for i, d in enumerate(lines) if d['txt'].rstrip()[-1:] in sentence_end)
+    width = max(d['w'] for d in lines)
+    tail = lines[last + 1:]
+    if tail and all(len(d['txt']) <= MENU_MAX_CHARS and d['w'] < 0.7 * width for d in tail):
+        return lines[:last + 1], tail
+    return lines, []
+
+def group_dialogue_blocks(items, full_screen=False, sentence_end=SENTENCE_END):
     """
     Splits the text boxes into separate blocks of text: lines close to each other (same dialogue box, same
     paragraph) stay together; distant ones (buttons, labels, other boxes) become their own block.
@@ -864,7 +865,11 @@ def group_dialogue_blocks(items, full_screen=False):
             b = items[j]
             gap_x = max(0, a['x1'] - b['x2'], b['x1'] - a['x2'])
             gap_y = max(0, a['y1'] - b['y2'], b['y1'] - a['y2'])
-            if gap_x <= max_gap and gap_y <= max_gap:
+            if full_screen and not a.get('vertical') and not b.get('vertical'):
+                together = _continues(a, b)
+            else:
+                together = gap_x <= max_gap and gap_y <= max_gap
+            if together:
                 parent[find(i)] = find(j)
 
     clusters = {}
@@ -878,10 +883,14 @@ def group_dialogue_blocks(items, full_screen=False):
         is_menu = key_value or (len(cluster) >= 2
                    and not any(d.get('vertical') for d in cluster)
                    and all((full_screen or len(cluster) >= MENU_MIN_LINES or len(d['txt']) <= MENU_MAX_CHARS)
-                           and d['txt'].rstrip(TRAILING_NOISE)[-1:] not in SENTENCE_END
+                           and d['txt'].rstrip(''.join(c for c in TRAILING_NOISE if c not in sentence_end))[-1:] not in sentence_end
                            for d in cluster))
         if is_menu:
             blocks.extend(([d], True) for d in cluster)
+        elif full_screen and not any(d.get('vertical') for d in cluster) and any(d['txt'].rstrip()[-1:] in sentence_end for d in cluster):
+            message, options = split_options(order_dialogue_items(cluster, font), sentence_end)
+            blocks.append((message, False))
+            blocks.extend(([d], True) for d in options)
         else:
             blocks.append((cluster, False))
     return sorted(blocks, key=lambda b: (min(d['y1'] for d in b[0]), min(d['x1'] for d in b[0])))
@@ -892,11 +901,11 @@ def _is_furigana_of(small, big):
         return False
     # A box that read as nothing (punctuation over a logo or a blurred background) is not text with furigana:
     # it must not swallow the real labels next to it
-    if not re.sub(r'[\s\W_]+', '', big.get('easy_txt', 'x')) or big.get('score', 1.0) < 0.1:
+    if not re.sub(r'[\s\W_]+', '', big.get('quick_txt', 'x')) or big.get('score', 1.0) < 0.1:
         return False
     # Detector boxes have a margin, so half-size kana can measure well over half of the text. A box of kana only (or
     # that could hardly be read) gets a looser size limit than one holding a real word
-    furigana_like = bool(re.fullmatch(r'[぀-ヿ\s]+', small.get('easy_txt', ''))) or small.get('score', 1.0) < 0.7
+    furigana_like = bool(re.fullmatch(r'[぀-ヿ\s]+', small.get('quick_txt', ''))) or small.get('score', 1.0) < 0.7
     if big.get('vertical'):
         # The detector tends to break the furigana column into short (non-vertical) pieces
         if small['w'] >= (0.75 if furigana_like else 0.6) * big['w'] or small['h'] > big['h']:
@@ -1126,31 +1135,31 @@ def _script_counts(text):
     jp = sum(1 for c in norm if _is_jp_char(c))
     return latin, jp
 
-def pick_name_text(easy_txt, manga_txt, padded_txt=None):
+def pick_name_text(quick_txt, read_txt, padded_txt=None):
     """
-    Chooses the speaker name reading between EasyOCR and MangaOCR according to the script.
-    MangaOCR only knows Japanese and "hallucinates" a kana in the middle of Latin names,
-    so the decision is by proportion. For Latin names, EasyOCR wins, with no Japanese leftovers.
+    Chooses the speaker name reading between the quick and the final one according to the script.
+    A Japanese recognizer can put a stray kana in the middle of Latin names,
+    so the decision is by proportion. For Latin names, the quick one wins, with no Japanese leftovers.
     """
-    easy = (padded_txt or easy_txt or '').strip()
+    easy = (padded_txt or quick_txt or '').strip()
     e_lat, e_jp = _script_counts(easy)
-    m_lat, m_jp = _script_counts(manga_txt)
+    m_lat, m_jp = _script_counts(read_txt)
 
     if e_jp == 0 and e_lat >= 3:
-        return clean_character_name(easy)  # EasyOCR read only Latin letters
+        return clean_character_name(easy)  # the quick reading has only Latin letters
     if m_jp >= 2 and m_jp > m_lat:
-        return clean_character_name(manga_txt)  # Japanese name
+        return clean_character_name(read_txt)  # Japanese name
     if e_lat >= 2 and e_lat > e_jp:
         return clean_character_name(''.join(c for c in easy if not _is_jp_char(c)))  # Latin name
     if m_jp >= 1:
-        return clean_character_name(manga_txt)
-    norm_m = unicodedata.normalize('NFKC', manga_txt).strip()
+        return clean_character_name(read_txt)
+    norm_m = unicodedata.normalize('NFKC', read_txt).strip()
     return clean_character_name(easy if len(easy) >= 2 else norm_m)
 
 def strip_latin_runs(text):
     """
     Removes English leftovers inside a Japanese dialogue box (e.g. the end of an English
-    subtitle that stayed glued to the same box and was "read" by MangaOCR as Latin letters).
+    subtitle that stayed glued to the same box and was read as Latin letters).
     Only acts on long runs of Latin letters; short acronyms such as HP or OK remain.
     """
     latin = 'A-Za-zＡ-Ｚａ-ｚ'
@@ -1171,51 +1180,51 @@ def drop_garbage_boxes(items):
 # Label text ending in a half-width キー that the recognizer reads as "t-", "t－" or "は－"
 _KEY_SUFFIX = re.compile(r'(?:(?<=[A-Za-zＡ-Ｚａ-ｚ])[tｔＴ＃#]|(?<=[）)])[はほt$])[-－ー]$')
 
-def clean_menu_label(easy_txt, manga_txt):
+def clean_menu_label(quick_txt, read_txt):
     """
     Fixes the two recurring misreadings of a menu label: the ending キー, and the key cap (ESC, TAB, F) drawn after a
     label, which is read as a few stray characters after a separator.
     """
-    text = _KEY_SUFFIX.sub('キー', manga_txt)
+    text = _KEY_SUFFIX.sub('キー', read_txt)
     text = re.sub(r'(?<=[ァ-ヶ])-(?=[ァ-ヶ])', 'ー', text)
-    if re.search(r'[:：]\s*[^\sぁ-ヿ]{1,6}$', easy_txt):
-        # EasyOCR saw the colon and then only the key cap (not kana: "難易度：らくらく" is a label with its value)
+    if re.search(r'[:：]\s*[^\sぁ-ヿ]{1,6}$', quick_txt):
+        # The quick reading saw the colon and then only the key cap (not kana: "難易度：らくらく" is a label with its value)
         cut = re.sub(r'[：・、][^：・、]{1,5}$', '', text)
         tail = text[len(cut):]
         if cut and not re.fullmatch(r'[：・、][一-龯]', tail):  # a single kanji after the colon is a value (属性：土)
             text = cut
     return re.sub(r'[：、]\s*[「｜\[［]\S{0,2}$', '：', text)
 
-def is_english_subtitle(easy_txt, manga_txt, full_screen=False):
+def is_english_subtitle(quick_txt, read_txt, full_screen=False):
     """
     Identifies whether the box is a subtitle or English text that must be ignored in the JP translation.
     """
     jp_pattern = r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]'
 
-    # 1. MangaOCR returned predominantly Latin letters (e.g. ｔｈｅｎｅｘｔ... in full width).
-    # MangaOCR only knows Japanese: when reading English it "hallucinates" garbage with one or another
+    # 1. The final reading has predominantly Latin letters (e.g. ｔｈｅｎｅｘｔ... in full width).
+    # A Japanese recognizer reading English leaves garbage with one or another
     # Japanese letter left over, so what matters is the proportion, not the total absence of Japanese characters.
-    norm_manga = unicodedata.normalize('NFKC', manga_txt).strip()
-    latin_chars_manga = sum(1 for c in norm_manga if c.isascii() and c.isalpha())
-    jp_chars_manga = len(re.findall(jp_pattern, norm_manga))
+    norm_read = unicodedata.normalize('NFKC', read_txt).strip()
+    latin_chars_read = sum(1 for c in norm_read if c.isascii() and c.isalpha())
+    jp_chars_read = len(re.findall(jp_pattern, norm_read))
     # On a whole screen, labels that mix Latin letters with kana (ADD1(L2)キー, Skipキー) are menu text, not a subtitle:
-    # an English line read by MangaOCR keeps at most one stray kana
-    if latin_chars_manga >= 4 and latin_chars_manga > jp_chars_manga and not (full_screen and jp_chars_manga >= 2):
+    # an English line keeps at most one stray kana
+    if latin_chars_read >= 4 and latin_chars_read > jp_chars_read and not (full_screen and jp_chars_read >= 2):
         return True
 
-    # 2. EasyOCR saw only Latin letters in the box
-    latin_chars_easy = sum(1 for c in easy_txt if c.isascii() and c.isalpha())
-    jp_chars_easy = len(re.findall(jp_pattern, easy_txt))
+    # 2. The quick reading saw only Latin letters in the box
+    latin_chars_easy = sum(1 for c in quick_txt if c.isascii() and c.isalpha())
+    jp_chars_easy = len(re.findall(jp_pattern, quick_txt))
     if latin_chars_easy >= 6 and jp_chars_easy == 0:
         return True
-    if latin_chars_easy >= 4 and jp_chars_easy <= 1 and not contains_japanese(manga_txt):
+    if latin_chars_easy >= 4 and jp_chars_easy <= 1 and not contains_japanese(read_txt):
         return True
 
     return False
 
 # A digit between two kana is a kana the PaddleOCR recognizer confused with a digit (フ read as 7, ト as 卜...)
 _KANA_DIGIT = re.compile(r'[぀-ヿ][0-9０-９]|[0-9０-９][぀-ヿ]')
-# PaddleOCR's confidence from which its reading of a menu label is trusted over MangaOCR's
+# Confidence from which the second opinion on a menu label is trusted over the Japanese reading
 SECOND_OPINION_MIN_SCORE = 0.9
 
 _SMALL_KANA = str.maketrans('ぁぃぅぇぉっゃゅょァィゥェォッャュョ', 'あいうえおつやゆよアイウエオツヤユヨ')
@@ -1223,25 +1232,25 @@ _SMALL_KANA = str.maketrans('ぁぃぅぇぉっゃゅょァィゥェォッャュ
 def _large_kana(text):
     return text.translate(_SMALL_KANA)
 
-def choose_menu_reading(manga_txt, rapid_txt, rapid_score):
+def choose_menu_reading(read_txt, rapid_txt, rapid_score):
     """
-    Chooses, for a label of a whole-screen menu, between the Japanese reader's text (`manga_txt`) and the second opinion
+    Chooses, for a label of a whole-screen menu, between the Japanese reader's text (`read_txt`) and the second opinion
     of PaddleOCR's Chinese model (`rapid_txt`). The Chinese model reads stylized UI fonts well but mistakes some kana for
     digits or symbols, so its reading is used when it is confident and has no such digit, and the first one otherwise.
     """
     rapid = (rapid_txt or '').strip()
-    if not rapid or not manga_txt.strip():
-        return manga_txt or rapid
+    if not rapid or not read_txt.strip():
+        return read_txt or rapid
     if _KANA_DIGIT.search(rapid) or rapid_score < SECOND_OPINION_MIN_SCORE:
-        return manga_txt
+        return read_txt
     # PaddleOCR's model is Chinese-first: it writes some kanji in their simplified form (变, 项), which Japanese does not use
     try:
         rapid.encode('cp932')
     except UnicodeEncodeError:
-        return manga_txt
-    # It also drops small kana (ウィ read as ウイ): when that is the only difference, MangaOCR's reading is the right one
-    if _large_kana(unicodedata.normalize('NFKC', manga_txt)) == _large_kana(unicodedata.normalize('NFKC', rapid)):
-        return manga_txt
+        return read_txt
+    # It also drops small kana (ウィ read as ウイ): when that is the only difference, the Japanese reading is the right one
+    if _large_kana(unicodedata.normalize('NFKC', read_txt)) == _large_kana(unicodedata.normalize('NFKC', rapid)):
+        return read_txt
     return rapid
 
 def _in_japanese_charset(char):
@@ -1299,7 +1308,7 @@ class JapaneseEngine(BaseOCREngine):
         """
         Reads the crops with RapidOCR's recognizer (no detection): a list of (text, score), or None if RapidOCR is not
         available (its models are downloaded on first use; without them the first reading stands). Its Chinese model
-        reads the stylized labels of game menus better than the Japanese readers do in many cases.
+        reads stylized menu labels better than the Japanese readers do in many cases.
         """
         if getattr(self, '_rapid_failed', False):
             return None
@@ -1310,7 +1319,7 @@ class JapaneseEngine(BaseOCREngine):
             for crop in crops:
                 result = rapidocr_certificate_fallback(
                     self._rapid.reader, cv2.cvtColor(np.array(crop.convert('RGB')), cv2.COLOR_RGB2BGR),
-                    use_det=False, use_cls=False, use_rec=True)
+                    use_det=False, use_cls=False, use_rec=True, return_word_box=False)
                 texts = list(result.txts) if result.txts else []
                 scores = list(result.scores) if result.scores else []
                 outs.append((''.join(texts), min(scores) if scores else 0.0))
@@ -1356,13 +1365,13 @@ class JapaneseEngine(BaseOCREngine):
         # Phase 1: filters the detected boxes and prepares the crops
         pending = []
         # (a picture to redraw may be large but is not read as a menu screen)
-        full_screen = mode != MODE_REDRAW and img_w >= FULL_SCREEN_MIN_SIZE[0] and img_h >= FULL_SCREEN_MIN_SIZE[1]
+        full_screen = mode != MODE_REDRAW and is_full_screen(img_w, img_h)
         
         for item in raw_res:
-            box, easy_txt, score = item[0], item[1].strip(), item[2] if len(item) > 2 else 0.95
+            box, quick_txt, score = item[0], item[1].strip(), item[2] if len(item) > 2 else 0.95
             
             # HUD button filter
-            if is_hud_element(easy_txt):
+            if is_hud_element(quick_txt):
                 continue
                 
             x1 = max(0, int(min(pt[0] for pt in box)))
@@ -1384,13 +1393,13 @@ class JapaneseEngine(BaseOCREngine):
             is_in_name_pos = (mode == MODE_DIALOGUE) and (not full_screen) and (not vertical) and (x1 <= 0.15 * img_w) and (y1 <= 0.30 * img_h) and (h >= 22) and ((w / max(1, h)) <= 5.0)
 
             
-            # 2. Ultra-fast pre-filter for English subtitles (0.00ms) BEFORE running MangaOCR:
+            # 2. Ultra-fast pre-filter for English subtitles BEFORE the final reading:
             if not is_in_name_pos:
-                ascii_letters = sum(1 for c in easy_txt if c.isascii() and c.isalpha())
-                jp_chars = len(re.findall(r'[぀-ゟ゠-ヿ一-龯]', easy_txt))
-                # (a label that mixes Latin letters with kana on a whole screen is read by MangaOCR first)
-                kana_label = full_screen and ((jp_chars >= 1 and bool(re.search(r'[぀-ヿ]', easy_txt)))
-                                              or bool(re.search(r'[A-Za-z]{3,}[tT]?[-ー]$', easy_txt)))
+                ascii_letters = sum(1 for c in quick_txt if c.isascii() and c.isalpha())
+                jp_chars = len(re.findall(r'[぀-ゟ゠-ヿ一-龯]', quick_txt))
+                # (a label that mixes Latin letters with kana on a whole screen gets its final reading first)
+                kana_label = full_screen and ((jp_chars >= 1 and bool(re.search(r'[぀-ヿ]', quick_txt)))
+                                              or bool(re.search(r'[A-Za-z]{3,}[tT]?[-ー]$', quick_txt)))
                 if score >= 0.20 and not kana_label and ((ascii_letters >= 4 and jp_chars <= 1) or (ascii_letters >= 2 and jp_chars == 0)):
                     # Secondary subtitle discarded instantly, saving heavy inference!
                     continue
@@ -1404,7 +1413,7 @@ class JapaneseEngine(BaseOCREngine):
             
             pending.append({
                 'crop': pil_img.crop((pad_x1, pad_y1, pad_x2, pad_y2)),
-                'box': box, 'easy_txt': easy_txt, 'score': score,
+                'box': box, 'quick_txt': quick_txt, 'score': score,
                 'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'w': w, 'h': h,
                 'is_in_name_pos': is_in_name_pos, 'vertical': vertical
             })
@@ -1432,15 +1441,15 @@ class JapaneseEngine(BaseOCREngine):
         name_candidates = []
         dialogue_items = []
 
-        for p, manga_txt in zip(pending, read_texts):
-            box, easy_txt, score = p['box'], p['easy_txt'], p['score']
+        for p, read_txt in zip(pending, read_texts):
+            box, quick_txt, score = p['box'], p['quick_txt'], p['score']
             x1, y1, x2, y2, w, h = p['x1'], p['y1'], p['x2'], p['y2'], p['w'], p['h']
             is_in_name_pos = p['is_in_name_pos']
 
             if is_in_name_pos:
                 # Names can be Western or Japanese
-                padded_txt = self._read_name_padded(gray, x1, y1, x2, y2, easy_txt)
-                final_name = pick_name_text(easy_txt, manga_txt, padded_txt)
+                padded_txt = self._read_name_padded(gray, x1, y1, x2, y2, quick_txt)
+                final_name = pick_name_text(quick_txt, read_txt, padded_txt)
 
                 if final_name:
                     name_box = [
@@ -1453,20 +1462,24 @@ class JapaneseEngine(BaseOCREngine):
                 continue
                 
             if full_screen:
-                manga_txt = clean_menu_label(easy_txt, manga_txt)
+                read_txt = clean_menu_label(quick_txt, read_txt)
 
             # Secondary filter in case it got past the pre-filter
-            if is_english_subtitle(easy_txt, manga_txt, full_screen):
+            if is_english_subtitle(quick_txt, read_txt, full_screen):
                 continue
                 
-            manga_txt = strip_latin_runs(manga_txt)
+            read_txt = strip_latin_runs(read_txt)
             # Version numbers, counters and other text that is not Japanese is not worth translating
-            if not contains_japanese(manga_txt):
+            if not contains_japanese(read_txt):
                 continue
-            if manga_txt and manga_txt not in ['...', '…', '‥']:
+            # The drawing of a key ([E], [Q]) reads as some kanji: a lone character has to be one in both readings
+            if full_screen and len(re.sub(r'[\s\W_]+', '', read_txt)) == 1 and (
+                    score < SINGLE_CHAR_MIN_SCORE or not contains_japanese(quick_txt)):
+                continue
+            if read_txt and read_txt not in ['...', '…', '‥']:
                 dialogue_items.append({
                     'box': box,
-                    'txt': manga_txt,
+                    'txt': read_txt,
                     'score': score,
                     'x1': x1, 'y1': y1,
                     'x2': x2, 'y2': y2,
@@ -1513,249 +1526,10 @@ class JapaneseEngine(BaseOCREngine):
 
         return results
 
-class MangaOCREngine(JapaneseEngine):
-    """
-    The former Japanese reader (`japanese_reader: "mangaocr"` in config.json): MangaOCR, with EasyOCR's CRAFT detector.
-    It needs PyTorch.
-    """
-    def __init__(self, device='cpu'):
-        require_torch()
-        import manga_ocr
-        logger.info("Loading MangaOCR + CRAFT Detector...")
-        self.detector, self.device = create_easyocr_reader(['ja', 'en'], device)
-        # Always loads on the CPU and moves to the chosen device (includes Intel XPU,
-        # which manga_ocr does not select on its own)
-        self.mocr = manga_ocr.MangaOcr(force_cpu=True)
-        self.crop_cache = OrderedDict()
-        self.last_timings = {}
-        if self.device != 'cpu':
-            try:
-                self.mocr.model.to(self.device)
-                self._recognize_batch([Image.new("RGB", (120, 48), "white")])  # warm-up
-                self._try_half_precision()
-                self._try_half_detector()
-            except Exception as e:
-                logger.warning(f"MangaOCR did not work on '{self.device}' ({e}). Using the CPU.")
-                self.mocr.model.to('cpu')
-                self.device = 'cpu'
-        logger.info("Japanese MangaOCR engine loaded successfully!")
-
-
-    BATCH_SIZE = 16
-    CROP_CACHE_SIZE = 256
-
-    def _try_half_precision(self):
-        """
-        fp16 on the GPU cuts the autoregressive decoding time (about 25% on small batches, which is the usual case)
-        with identical readings in tests; falls back to fp32 if the device does not handle it.
-        """
-        if self.device not in ('cuda', 'xpu'):
-            return
-        model = self.mocr.model
-        probe = Image.new("RGB", (240, 48), "white")
-        try:
-            expected = self._recognize_batch([probe])
-            model.half()
-            if self._recognize_batch([probe]) != expected:
-                raise RuntimeError("fp16 reading differs from fp32")
-            logger.info("MangaOCR running in half precision (fp16).")
-        except Exception as e:
-            logger.warning(f"fp16 not usable on '{self.device}' ({e}); keeping fp32.")
-            model.float()
-
-    def _try_half_detector(self):
-        """
-        CRAFT in fp16: about 30% faster detection. Kept only if it finds the same boxes as fp32 on a test image.
-        """
-        craft = getattr(self.detector, 'detector', None)
-        if craft is None or self.device not in ('cuda', 'xpu'):
-            return
-        torch = require_torch()
-        probe = np.zeros((128, 512, 3), dtype=np.uint8)
-        cv2.putText(probe, "HELLO WORLD 123", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 2, (255, 255, 255), 4)
-
-        def to_float(out):
-            if torch.is_tensor(out):
-                return out.float()
-            return type(out)(to_float(o) for o in out) if isinstance(out, (tuple, list)) else out
-
-        handles = []
-        try:
-            expected = [np.array(box) for box, *_ in self.detector.readtext(probe)]
-            craft.half()
-            handles.append(craft.register_forward_pre_hook(
-                lambda m, args: tuple(a.half() if torch.is_tensor(a) and a.is_floating_point() else a for a in args)))
-            handles.append(craft.register_forward_hook(lambda m, args, out: to_float(out)))
-            got = [np.array(box) for box, *_ in self.detector.readtext(probe)]
-            if len(got) != len(expected) or any(np.abs(a - b).max() > 3 for a, b in zip(got, expected)):
-                raise RuntimeError("fp16 boxes differ from fp32")
-            logger.info("CRAFT detector running in half precision (fp16).")
-        except Exception as e:
-            logger.warning(f"fp16 detector not usable on '{self.device}' ({e}); keeping fp32.")
-            for h in handles:
-                h.remove()
-            craft.float()
-
-    # Sample dialogue for the shape warm-up: lengths vary so the recognizer sees many box widths and batch sizes
-    WARMUP_TEXT = "今日はとても良い天気ですね本当にそれでいいのですか私はまだ迷っていますでもあなたがそう言うなら信じます"
-    WARMUP_MAX_RATIO = 24
-    WARMUP_FONTS = ("YuGothB.ttc", "meiryo.ttc", "msgothic.ttc")
-
-    def warm_up(self, shapes=None):
-        """
-        Loads the models and, given the (width, height) of the capture regions, pre-compiles the GPU kernels for those
-        sizes: each new input shape costs seconds on the first use (detector for a new frame size, recognizer for each new
-        box width), and that used to land on the user's first dialogues.
-        """
-        torch = require_torch()
-        self.detector.readtext(np.zeros((128, 512, 3), dtype=np.uint8))
-        with torch.inference_mode():
-            self._recognize_batch([Image.new("RGB", (240, 48), "white")])
-        if self.device == 'cpu':
-            return
-        for i, (w, h) in enumerate(shapes or []):
-            try:
-                self._warm_shape(int(w), int(h), full=(i == 0))
-            except Exception as e:
-                logger.debug(f"Shape warm-up {w}x{h} failed: {e}")
-        self.crop_cache.clear()
-
-    def _warm_shape(self, width, height, full):
-        """Compiles the kernels for a region size: detector (frame size), recognizer (box width x batch) and MangaOCR (batch)."""
-        from PIL import ImageDraw, ImageFont
-        torch = require_torch()
-        if width < 64 or height < 48:
-            return
-        self.extract_text_boxes(np.full((height, width, 3), 30, np.uint8))  # frame-size kernels of the detector
-        if not full:  # recognizer and MangaOCR shapes do not depend on the region: the first one is enough
-            return
-        # Recognizer: each box is read on its own and resized to a height of 64, so the only shape that varies is
-        # ceil(width / height); with several boxes per batch the combinations would be too many to pre-compile
-        box_h = 40
-        for ratio in range(1, min(self.WARMUP_MAX_RATIO, width // 8) + 1):
-            gray = np.zeros((box_h + 10, box_h * ratio + 10), np.uint8)
-            self.detector.recognize(gray, horizontal_list=[[0, box_h * ratio, 0, box_h]], free_list=[], batch_size=1)
-        # MangaOCR: one model pass per batch size, decoding a realistic number of tokens
-        size = 40
-        font = None
-        for name in self.WARMUP_FONTS:
-            try:
-                font = ImageFont.truetype(os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", name), size)
-                break
-            except OSError:
-                continue
-        if font is None:
-            font = ImageFont.load_default(size)
-        crops = []
-        for chars in (8, 20, 50):
-            crop = Image.new("RGB", (size * chars, size + 16), (30, 30, 50))
-            ImageDraw.Draw(crop).text((8, 6), self.WARMUP_TEXT[:chars], font=font, fill=(255, 255, 255))
-            crops.append(crop)
-        with torch.inference_mode():
-            for count in range(1, 9):
-                self._recognize_batch([crops[i % len(crops)] for i in range(count)])
-            self._recognize_batch(crops[-1:])
-
-    @staticmethod
-    def _strip_windows(length):
-        """Reading windows (start, end) of a strip with the given length (width or height)."""
-        if length <= 360:
-            return [(0, length)]
-        windows = []
-        for start in range(0, length, 260):
-            end = min(length, start + 340)
-            windows.append((start, end))
-            if end == length:
-                break
-        return windows
-
-    def _recognize_batch(self, pil_imgs):
-        """Runs MangaOCR in batches (one model pass per BATCH_SIZE crops)."""
-        torch = require_torch()
-        from manga_ocr.ocr import post_process as manga_ocr_post_process
-        mocr = self.mocr
-        texts = []
-        for i in range(0, len(pil_imgs), self.BATCH_SIZE):
-            group = pil_imgs[i:i + self.BATCH_SIZE]
-            pixels = torch.stack([mocr._preprocess(im.convert("L").convert("RGB")) for im in group])
-            out = mocr.model.generate(pixels.to(mocr.model.device, mocr.model.dtype), max_length=300).cpu()
-            for ids in out:
-                texts.append(manga_ocr_post_process(mocr.tokenizer.decode(ids, skip_special_tokens=True)))
-        return texts
-
-    def _read_strips(self, pil_imgs, vertical=None):
-        """
-        Reads several strips in a single batch, applying the stitching of the sliding windows.
-        `vertical` says, for each strip, whether it is vertical text (by default, decided by the aspect ratio).
-        """
-        if vertical is None:
-            vertical = [is_vertical_box(*img.size) for img in pil_imgs]
-        # Strips identical to ones already read (e.g. earlier lines while typing) come from the cache
-        keys = [self._crop_key(img) + (bool(v),) for img, v in zip(pil_imgs, vertical)]
-        todo = [i for i, k in enumerate(keys) if k not in self.crop_cache]
-        if todo:
-            fresh = self._read_strips_uncached([pil_imgs[i] for i in todo], [vertical[i] for i in todo])
-            for i, text in zip(todo, fresh):
-                self.crop_cache[keys[i]] = text
-                if len(self.crop_cache) > self.CROP_CACHE_SIZE:
-                    self.crop_cache.popitem(last=False)
-        for k in keys:
-            self.crop_cache.move_to_end(k)
-        return [self.crop_cache[k] for k in keys]
-
-    @staticmethod
-    def _crop_key(img):
-        return (img.size, hashlib.blake2b(img.tobytes(), digest_size=16).digest())
-
-    def _read_strips_uncached(self, pil_imgs, vertical):
-        # Vertical boxes become one unit per column (read right to left)
-        units = []
-        for i, (img, is_vert) in enumerate(zip(pil_imgs, vertical)):
-            parts = split_vertical_columns(img) if is_vert else [img]
-            units.extend((i, part) for part in parts)
-
-        crops, spans = [], []
-        for _, img in units:
-            w, h = img.size
-            start = len(crops)
-            vertical = is_vertical_box(w, h)
-            length = h if vertical else w
-            for a, b in self._strip_windows(length):
-                if length <= 360:
-                    crops.append(img)
-                elif vertical:
-                    crops.append(img.crop((0, a, w, b)))
-                else:
-                    crops.append(img.crop((a, 0, b, h)))
-            spans.append((start, len(crops)))
-
-        torch = require_torch()
-        with torch.inference_mode():
-            texts = [t.strip() for t in self._recognize_batch(crops)]
-
-        results = []
-        for start, end in spans:
-            chunk_texts = texts[start:end]
-            if len(chunk_texts) == 1:
-                results.append(chunk_texts[0])
-                continue
-            chunks = []
-            for t in chunk_texts:
-                if t and t not in ['...', '…', '‥']:
-                    chunks.append(t)
-                if t and t.endswith('」'):
-                    break
-            results.append(stitch_ocr_chunks(chunks))
-
-        merged = [""] * len(pil_imgs)
-        for (i, _), text in zip(units, results):
-            merged[i] += text
-        return merged
-
 class RapidJapaneseEngine(JapaneseEngine):
     """
-    Default engine for Japanese: RapidOCR (PP-OCR on ONNX Runtime) inside the Japanese pipeline. It does not need
-    PyTorch and runs on the CPU. The Japanese PP-OCRv4 model makes the first pass, which the filters work on; the final
+    Default engine for Japanese: RapidOCR (PP-OCR on ONNX Runtime) inside the Japanese pipeline. It runs
+    on the CPU. The Japanese PP-OCRv4 model makes the first pass, which the filters work on; the final
     reading is PP-OCRv6's, corrected by it (`merge_readings`). The recognizers only read horizontal lines, so a vertical
     column is first rebuilt as one (`column_to_line`).
     """
@@ -1764,7 +1538,6 @@ class RapidJapaneseEngine(JapaneseEngine):
     def __init__(self):
         self.rapid = RapidOCREngine('ja')
         self.latest = RapidOCREngine('ja', latest=True)
-        self.device = self.rapid.device
         self.last_timings = {}
 
     def warm_up(self):
@@ -1775,10 +1548,31 @@ class RapidJapaneseEngine(JapaneseEngine):
         """(text, score) of an image of one horizontal line, by the Japanese model unless another engine is given."""
         result = rapidocr_certificate_fallback(
             (engine or self.rapid).reader, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
-            use_det=False, use_cls=False, use_rec=True)
+            use_det=False, use_cls=False, use_rec=True, return_word_box=False)
         if result is None or not result.txts:
             return '', 0.0
         return fix_long_vowel("".join(result.txts)), float(min(result.scores))
+
+    def _read_labels(self, rgb):
+        """([(text, x1, x2)], score) of a row: usually one label, several if the detector joined them (`split_labels`)."""
+        result = rapidocr_certificate_fallback(
+            self.rapid.reader, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+            use_det=False, use_cls=False, use_rec=True, return_word_box=True)
+        width = rgb.shape[1]
+        if result is None or not result.txts:
+            return [('', 0, width)], 0.0
+        text, score = "".join(result.txts), float(min(result.scores))
+        try:
+            info = result.word_results[0]
+            chars = [(c, (col + 0.5) * width / info.line_txt_len)
+                     for word, cols in zip(info.words, info.word_cols) for c, col in zip(word, cols)]
+        except (AttributeError, IndexError, TypeError, ZeroDivisionError):
+            chars = []  # (another version of RapidOCR)
+        complete = len(chars) == len(text.replace(' ', ''))
+        parts = split_labels(chars, width, rgb.shape[0]) if complete else []
+        if len(parts) < 2:
+            parts = [(text, 0, width)]
+        return [(fix_long_vowel(t), a, b) for t, a, b in parts], score
 
     def _recognize_best(self, rgb):
         """`_recognize_line` with both models."""
@@ -1813,7 +1607,8 @@ class RapidJapaneseEngine(JapaneseEngine):
             x2, y2 = points.max(axis=0).astype(int)
             if x2 > x1 and y2 > y1:
                 boxes.append([int(x1), int(x2), int(y1), int(y2)])
-        if not (img_w >= FULL_SCREEN_MIN_SIZE[0] and img_h >= FULL_SCREEN_MIN_SIZE[1]):
+        full_screen = is_full_screen(img_w, img_h)
+        if not full_screen:
             align_rows(boxes)
         t1 = time.perf_counter()
         gray = cv2.cvtColor(image_np, cv2.COLOR_RGB2GRAY)
@@ -1826,6 +1621,10 @@ class RapidJapaneseEngine(JapaneseEngine):
                 # which would then pass for its furigana: the box is narrowed to the columns found in it
                 ranges = vertical_column_ranges(crop)
                 x1, x2 = x1 + min(left for left, _ in ranges), x1 + max(right for _, right in ranges)
+            elif full_screen and x2 - x1 > 2.5 * (y2 - y1):
+                parts, score = self._read_labels(np.array(crop.convert('RGB')))
+                raw_res.extend(([[x1 + a, y1], [x1 + b, y1], [x1 + b, y2], [x1 + a, y2]], text, score) for text, a, b in parts)
+                continue
             text, score = self._read_text(pil_img.crop((x1, y1, x2, y2)))
             raw_res.append(([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], text, score))
         self.last_timings['detect'] = t1 - t0
@@ -1844,17 +1643,25 @@ class RapidJapaneseEngine(JapaneseEngine):
 # 2. TRANSLATION ENGINE AND MANAGER (FACTORY)
 # ==========================================
 
+ENGINE_SERVER = "AI server"  # what translation infos call the user's own AI server
+AI_ENGINES = ("Groq", ENGINE_SERVER)
+
+
 class GroqSlot:
-    """One saved Groq key: its client and its own circuit breaker."""
-    def __init__(self, client, breaker):
+    """
+    One saved Groq key: its client and its own circuit breaker. The user's own AI server is also a slot, the only one,
+    with its own `models` (None = the Groq models of the engine).
+    """
+    def __init__(self, client, breaker, models=None):
         self.client = client
         self.breaker = breaker
+        self.models = models
 
 
 class TranslationEngine:
     """
     Translation engine:
-    1. Primary: Groq AI (Qwen-2.5 27B) - contextual OCR self-correction and natural language for general content (interfaces, documents, videos and games)
+    1. Primary: Groq AI (Qwen-2.5 27B) - contextual OCR self-correction and natural language for on-screen text
     2. Secondary: classic fallback to MyMemory / Google Translate if offline or without a key
     """
     DEFAULT_GROQ_MODELS = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
@@ -1874,6 +1681,8 @@ class TranslationEngine:
         
         # 1. Tries to initialize the Groq clients, one per saved key (the first is used until it reaches its limit)
         self._slots = []
+        self.check_translations = True  # ask again when the answer lost a number, a variable, a glossary term...
+        self._server = None  # (address, model, timeout) of the user's own AI server, used instead of Groq
         self._idle_breaker = CircuitBreaker("Groq")  # what `groq_breaker` is while there is no key
         self.refresh_groq_client()
 
@@ -1918,8 +1727,42 @@ class TranslationEngine:
         if self._slots:
             self._slots[0].breaker = breaker
 
+    @property
+    def ai_name(self):
+        """Name of the AI in the translation infos."""
+        return ENGINE_SERVER if self._server else "Groq"
+
+    @property
+    def groq_clients(self):
+        """The clients of the saved Groq keys; none while the AI is the user's own server."""
+        return [] if self._server else [slot.client for slot in self._slots]
+
+    def configure_ai(self, provider="groq", url="", model="", timeout=30):
+        """Chooses who translates: Groq, or the server at `url` ('server'). An incomplete server means no AI."""
+        server = (url, model, timeout) if provider == "server" else None
+        if server != self._server:
+            self._server = server
+            self.refresh_groq_client()
+
+    def _server_slots(self):
+        url, model, timeout = self._server
+        if not url or not model:
+            logger.warning("The AI server has no address or model: using the traditional translators.")
+            return []
+        client = ai_server.AIServerClient(url, secrets_store.ai_server_key(ai_server.origin(url)), timeout)
+        logger.info(f"AI Translation Engine enabled (AI server, model {model})!")
+        return [GroqSlot(client, CircuitBreaker(ENGINE_SERVER), models=[model])]
+
     def refresh_groq_client(self):
-        """(Re)creates a Groq client for each saved key; without a key, only the classic translators are used."""
+        """
+        (Re)creates the AI clients: one for each saved Groq key, or the one of the user's server. Without them, only the
+        classic translators are used.
+        """
+        if self._server:
+            self._slots = slots = self._server_slots()
+            if slots:
+                self._idle_breaker = slots[0].breaker
+            return
         keys = secrets_store.groq_keys()
         slots = []
         if keys:
@@ -1938,12 +1781,12 @@ class TranslationEngine:
             self._idle_breaker = slots[0].breaker
 
     def warm_up(self):
-        """Opens the HTTPS connection to Groq (DNS + TLS) without spending tokens, so the first translation comes out faster."""
+        """Opens the connection to the AI (DNS + TLS) without spending tokens, so the first translation comes out faster."""
         if self.groq_client:
             try:
                 self.groq_client.models.list()
             except Exception as e:
-                logger.debug(f"Groq pre-connection failed: {e}")
+                logger.debug(f"AI pre-connection failed: {e}")
 
     def translate(self, text, is_name=False):
         return self.translate_with_info(text, is_name)[0]
@@ -1988,6 +1831,11 @@ class TranslationEngine:
 
     def _fallback(self, translator, text):
         """Calls a backup translator with a time limit; None if it fails, hangs or returns an error page."""
+        if isinstance(getattr(translator, '_url_params', None), dict):
+            # deep_translator keeps the text of the request in the object: shared by the parallel requests of one
+            # screen, a label would get the translation of another
+            translator = copy.copy(translator)
+            translator._url_params = dict(translator._url_params)
         try:
             res = self._fallback_pool.submit(translator.translate, text).result(timeout=self.FALLBACK_TIMEOUT)
         except FutureTimeout:
@@ -1999,13 +1847,13 @@ class TranslationEngine:
             return res.strip()
         return None
 
-    def _ask_groq(self, client, system_prompt, text, max_tokens=150, strip_quotes=True):
+    def _ask_groq(self, client, system_prompt, text, max_tokens=150, strip_quotes=True, models=None):
         """
         Asks one key's client, trying the models in order. Returns (translation or None, errors, rate_limited,
         key_refused, retry_after).
         """
         errors, limited, refused, retry_after = 0, False, False, None
-        for model_candidate in self.groq_models:
+        for model_candidate in models or self.groq_models:
             try:
                 res = client.chat.completions.create(
                     messages=[
@@ -2017,6 +1865,7 @@ class TranslationEngine:
                     temperature=0.1,
                     # gpt-oss reasons before answering: without this, the reasoning eats the token budget and cuts the line
                     **({"reasoning_effort": "low"} if model_candidate.startswith("openai/gpt-oss") else {}),
+                    **({"timeout": self.LINES_TIMEOUT} if self.spoken_lines else {}),
                 )
                 translated = res.choices[0].message.content.strip()
                 # Removes quotes if the AI added them
@@ -2029,7 +1878,7 @@ class TranslationEngine:
                 limited = limited or self._is_rate_limit(e)
                 refused = refused or self._is_auth_error(e)
                 retry_after = retry_after or self._retry_after(e)
-                logger.debug(f"Groq ({model_candidate}) failed: {e}")
+                logger.debug(f"{self.ai_name} ({model_candidate}) failed: {e}")
         return None, errors, limited, refused, retry_after
 
     def _groq_complete(self, system_prompt, text, max_tokens=150, strip_quotes=True):
@@ -2046,7 +1895,7 @@ class TranslationEngine:
                 continue
             attempted = True
             answer, errors, slot_limited, slot_refused, retry_after = self._ask_groq(
-                slot.client, system_prompt, text, max_tokens, strip_quotes)
+                slot.client, system_prompt, text, max_tokens, strip_quotes, slot.models)
             if answer:
                 slot.breaker.record_success()
                 return answer, number, len(slots), False
@@ -2068,10 +1917,47 @@ class TranslationEngine:
     PAGE_MAX_CHARS = 3200
     _NUMBER_RE = re.compile(r"(?m)^[ \t]*\[(\d+)\][ \t]*")
 
+    # Between a spoken line and its translation, when the paragraphs are lines of speech (see `_lines_rules`)
+    LINE_MARK = "|||"
+    LINES_TIMEOUT = 30.0  # seconds; nobody is waiting for these on the screen
+    LINES_MAX_BLOCKS = 30  # lines are short, and the free plan of Groq allows few requests a day
+    spoken_lines = False  # True while the lines of an audio file are translated (OCRTranslator.translate_paragraphs)
+    wait_for_limit = None  # (seconds) -> False to give up: when set, a limit is waited for before using the backup translators
+
+    def _lines_rules(self, source_name, target_name):
+        """
+        Lines of speech are often pieces of a sentence. Asked for a continuous text, the AI moves words from one line to
+        the next and the subtitles stop matching the voice. Copying each line before translating it keeps them together.
+        """
+        return (
+            f"You are a professional subtitle translator ({source_name} to {target_name}). The user message is what is said in "
+            f"a recording, split into numbered lines [1], [2], ... in order. It was written down by speech recognition: a word "
+            f"that makes no sense is probably another one that sounds the same, so translate what was most likely said.\n"
+            f"Rules:\n"
+            f"1. Answer one line for each line, in this format: [number] the original line copied exactly {self.LINE_MARK} "
+            f"its translation into {target_name}\n"
+            f"2. Each translation says only what its own line says, even when the line is a piece of a sentence that goes on in "
+            f"the next one: a piece stays a piece. Never move words to another line, and never merge, split, skip or reorder lines.\n"
+            f"3. Read all the lines first: names, pronouns, tense and tone must agree from one to the next. Write natural, "
+            f"concise spoken {target_name}."
+            + (" In Japanese, people call the person they are talking to by name or title instead of 'you': unless it is clearly "
+               "about somebody else, 先生って忘れっぽいよね is 'You're forgetful, Sensei', not 'The teacher is forgetful'. "
+               "Titles such as Sensei and Senpai are kept." if self.source == "ja" else "") + "\n"
+            f"4. Return EXCLUSIVELY those lines, with no comments and no quotes."
+        )
+
+    def _line_translation(self, original, answer):
+        """The translation out of 'original ||| translation', or None if the line that was copied is another one."""
+        copied, mark, translation = answer.partition(self.LINE_MARK)
+        if not mark or not translation.strip():
+            return None
+        same = difflib.SequenceMatcher(None, "".join(original.split()), "".join(copied.split())).ratio() >= 0.6
+        return translation.strip() if same else None
+
     def _page_prompt(self, history, terms):
         source_name = language(self.source).prompt
         target_name = language(self.target).prompt
-        prompt = (
+        prompt = self._lines_rules(source_name, target_name) if self.spoken_lines else (
             f"You are a general translator and a high-precision localization specialist ({source_name} to {target_name}). "
             f"The user message is ONE PAGE of a document, split into numbered paragraphs [1], [2], ... in reading order "
             f"(headings, paragraphs, contents entries, captions, footnotes). The text was read by OCR or extracted from a PDF "
@@ -2095,8 +1981,9 @@ class TranslationEngine:
     def _page_chunks(self, texts):
         """Indexes of the paragraphs, grouped so that no request is too long."""
         chunks, current, size = [], [], 0
+        most = self.LINES_MAX_BLOCKS if self.spoken_lines else self.PAGE_MAX_BLOCKS
         for i, text in enumerate(texts):
-            if current and (len(current) >= self.PAGE_MAX_BLOCKS or size + len(text) > self.PAGE_MAX_CHARS):
+            if current and (len(current) >= most or size + len(text) > self.PAGE_MAX_CHARS):
                 chunks.append(current)
                 current, size = [], 0
             current.append(i)
@@ -2128,7 +2015,7 @@ class TranslationEngine:
         glossary = dict(terms or {})
         state = {"history": history}
 
-        def run(indices):
+        def run(indices, last=False):
             """Asks for these paragraphs. False when the AI could not be reached (limits, a failure): stop asking."""
             chunk_texts = [texts[i] for i in indices]
             if terms is None:
@@ -2136,9 +2023,14 @@ class TranslationEngine:
                     glossary.update(self.glossary.matches(t))
             t0 = time.time()
             numbered = "\n".join(f"[{n}] {t}" for n, t in enumerate(chunk_texts, start=1))
-            budget = min(4096, int(sum(len(t) for t in chunk_texts) * 1.6) + 60 * len(indices) + 200)
+            budget = min(4096, int(sum(len(t) for t in chunk_texts) * (3.2 if self.spoken_lines else 1.6)) + 60 * len(indices) + 200)
             reply, number, keys, limited = self._groq_complete(self._page_prompt(state["history"], glossary), numbered,
                                                                budget, strip_quotes=False)
+            if not reply and limited and self.wait_for_limit:
+                pause = min((slot.breaker.remaining() for slot in self._slots), default=0.0) + 0.5
+                logger.info(f"Limit reached: waiting {pause:.0f} s to go on with the AI.")
+                if self.wait_for_limit(pause):
+                    return run(indices, last)
             if not reply:
                 logger.warning(f"The AI did not answer the request for {len(indices)} paragraphs"
                                f"{' (limit reached)' if limited else ''}: they are translated one by one.")
@@ -2154,24 +2046,61 @@ class TranslationEngine:
                                f"{'; asking for each half separately' if len(indices) > 2 else ''}.")
                 if len(indices) > 2:
                     middle = len(indices) // 2
-                    return all(run(part) is not False for part in (indices[:middle], indices[middle:]))
+                    return all(run(part, last) is not False for part in (indices[:middle], indices[middle:]))
                 return True
+            if self.spoken_lines:
+                found = {n: self._line_translation(texts[i], found[n]) for n, i in enumerate(indices, start=1)}
             ms = (time.time() - t0) * 1000 / max(1, len(indices))
             for n, i in enumerate(indices, start=1):
-                results[i] = (found[n], {'engine': 'Groq', 'ms': ms, 'limited': False, 'key': number, 'keys': keys})
+                if found[n] is None:
+                    continue  # out of step: the caller asks for this line on its own
+                own_terms = {k: v for k, v in glossary.items() if k in texts[i]}
+                if not last and self._problems(texts[i], found[n], own_terms):
+                    continue  # it lost something: the caller asks for this paragraph on its own
+                results[i] = (found[n], {'engine': self.ai_name, 'ms': ms, 'limited': False, 'key': number, 'keys': keys})
             # the next piece of the page continues from this one
-            state["history"] = (list(state["history"] or []) + [("", texts[i], results[i][0]) for i in indices])[-3:]
+            state["history"] = (list(state["history"] or []) + [("", texts[i], found[n]) for n, i in enumerate(indices, start=1) if found[n]])[-3:]
             return True
 
         for chunk in self._page_chunks(texts):
             if run(chunk) is False:
                 break  # limits or a failure: the rest of the page is left to the caller
+        else:
+            missing = [i for i, result in enumerate(results) if result is None]
+            if self.spoken_lines and len(missing) > 1:  # once more together: one by one they would be a request each
+                run(missing[:self.LINES_MAX_BLOCKS], last=True)
         return results
+
+    def _problems(self, original, translation, terms):
+        """What the translation lost, for the AI to correct ([] with the check turned off)."""
+        if not self.check_translations:
+            return []
+        return [detail for _, detail in find_problems(original, translation, self.source, self.target, terms)]
+
+    def _ask_checked(self, system_prompt, text, budget, terms):
+        """
+        A translation from the AI, checked: one that lost something is asked for once more, saying what was wrong, and
+        the better of the two is kept. Returns (translation or None, key, keys, limited, remaining problems).
+        """
+        first = self._groq_complete(system_prompt, text, budget)
+        problems = self._problems(text, first[0], terms) if first[0] else []
+        if not problems:
+            return (*first, [])
+        logger.info(f"Translation asked again: {'; '.join(problems)}")
+        retry_prompt = (system_prompt + f"\nA previous attempt answered:\n{first[0]}\nIt has these mistakes, which your "
+                        "answer must correct:\n" + "\n".join(f"- {p}" for p in problems))
+        second = self._groq_complete(retry_prompt, text, budget)
+        if second[0]:
+            left = self._problems(text, second[0], terms)
+            if len(left) < len(problems):
+                return (*second, left)
+        return (*first, problems)
 
     def translate_with_info(self, text, is_name=False, context=None, terms=None):
         """
-        Translates and reports who answered: (text, {'engine': 'Groq'|'MyMemory'|'Google'|'failed',
-        'ms': latency, 'limited': True if Groq refused because of a request rate limit}).
+        Translates and reports who answered: (text, {'engine': 'Groq'|'AI server'|'MyMemory'|'Google'|'failed',
+        'ms': latency, 'limited': True if the AI refused because of a request rate limit}). A translation that still looks
+        wrong after asking twice also has 'problems', the list of what it lost: it is shown but not saved.
         `context` ({'history': [(speaker, original, translation)], 'speaker': name}) only applies to the AI and to dialogue lines.
         `terms` are the glossary matches, when the caller already has them.
         """
@@ -2228,26 +2157,21 @@ class TranslationEngine:
 
             # A line of dialogue is short; a whole paragraph of a document needs room, or it comes back cut
             budget = min(4096, max(150, int(len(text) * 1.6) + 100))
-            translated, number, keys, limited = self._groq_complete(system_prompt, text, budget)
+            translated, number, keys, limited, problems = self._ask_checked(system_prompt, text, budget, terms)
             if translated:
-                return translated, info('Groq', key=number, keys=keys)
+                return translated, info(self.ai_name, key=number, keys=keys, **({'problems': problems} if problems else {}))
 
         # Classic translators do not accept instructions: applies the glossary by swapping the terms in the text
         fallback_text = text
         for k, v in terms.items():
             fallback_text = fallback_text.replace(k, v)
 
-        # Attempt 2: Fallback to MyMemory
-        if self.mymemory:
-            res = self._fallback(self.mymemory, fallback_text)
+        # Attempt 2: Fallback to MyMemory; attempt 3: to Google
+        for engine, translator in (('MyMemory', self.mymemory), ('Google', self.google)):
+            res = self._fallback(translator, fallback_text) if translator else None
             if res:
-                return res, info('MyMemory')
-
-        # Attempt 3: Fallback to Google
-        if self.google:
-            res = self._fallback(self.google, fallback_text)
-            if res:
-                return res, info('Google')
+                problems = self._problems(text, res, terms)
+                return res, info(engine, **({'problems': problems} if problems else {}))
 
         return FAILED, info('failed')
 
@@ -2255,34 +2179,18 @@ class OCRTranslator:
     """
     System facade / manager:
     Creates the ideal engine and handles the cache and the translation.
-    - source_lang == 'ja': Uses RapidJapaneseEngine, or MangaOCREngine with japanese_reader='mangaocr'
-    - languages in `languages._RAPIDOCR` (Chinese, Korean, English, Portuguese, Spanish): Uses RapidOCREngine
-    - any other language: Uses EasyOCREngine
+    - source_lang == 'ja': Uses RapidJapaneseEngine
+    - the other languages: Uses RapidOCREngine
     """
-    def __init__(self, source_lang='ja', target_lang='en', device_preference='auto', groq_models=None,
-                 context_lines=3, warm_shapes=None, japanese_reader='rapidocr'):
-        mangaocr = source_lang == 'ja' and japanese_reader == 'mangaocr'
-        if rapidocr_language(source_lang) and not mangaocr:
-            device_preference = 'cpu'  # RapidOCR only runs on the CPU, and looking for a GPU would load PyTorch
-        device, device_label = resolve_device(device_preference)
-        logger.info(f"Initializing Translator... (device: {device_label})")
-        
+    def __init__(self, source_lang='ja', target_lang='en', groq_models=None, context_lines=3, settings=None):
+        if not rapidocr_language(source_lang):
+            raise ValueError(f"No OCR model for the source language {source_lang!r}")
+        logger.info("Initializing Translator...")
+
         self.source_lang = source_lang
         self.target_lang = target_lang
-        
-        if mangaocr:
-            self.engine = MangaOCREngine(device=device)
-        elif source_lang == 'ja':
-            self.engine = RapidJapaneseEngine()
-        elif rapidocr_language(source_lang):
-            self.engine = RapidOCREngine(lang=source_lang, device=device)
-        else:
-            self.engine = EasyOCREngine(lang=source_lang, device=device)
+        self.engine = RapidJapaneseEngine() if source_lang == 'ja' else RapidOCREngine(lang=source_lang)
 
-        # The engine may have gone back to the CPU if the GPU failed
-        self.device = self.engine.device
-        self.device_label = device_label if self.device == device else resolve_device('cpu')[1]
-            
         self.translator = TranslationEngine(source=source_lang, target=target_lang, groq_models=groq_models)
         
         self.translation_cache = {}
@@ -2295,15 +2203,46 @@ class OCRTranslator:
         self._lock = threading.Lock()
         # Scene stability state per capture region (None = single region)
         self._region_state = {}
+        self._in_flight = {}  # cache key -> Future of the request being answered
         # Previous lines already translated, per region, sent to the AI as context (0 disables)
         self.context_lines = max(0, int(context_lines))
         self._context = {}
         self.last_translation_info = None
+        self.text_rules = TextRules()  # cleaning rules of the profile, applied to the text read
+        self.reuse_similar_lines = True
+        if settings:
+            self.apply_settings(settings)  # before the warm-up, which connects to the AI that was chosen
 
-        self.warm_up(warm_shapes)
+        self.warm_up()
         
-        logger.info(f"Translator ready to use! (Target: {target_lang.upper()}, device: {self.device_label})")
+        logger.info(f"Translator ready to use! (Target: {target_lang.upper()})")
 
+
+    def apply_settings(self, config):
+        """Applies the preferences (config.json) that can change without loading the engine again."""
+        self.text_rules = TextRules(config.get("text_rules"))
+        self.reuse_similar_lines = bool(config.get("reuse_similar_lines", True))
+        self.translator.check_translations = bool(config.get("check_translations", True))
+        self.translator.configure_ai(config.get("ai_provider", "groq"), config.get("ai_server_url", ""),
+                                     config.get("ai_server_model", ""), config.get("ai_server_timeout", 30))
+
+    def correct_translation(self, original, translated):
+        """
+        Saves the user's own translation of a text, used from now on whenever it appears, and puts it in what the regions
+        show. An empty translation removes the correction. Returns True if it was saved.
+        """
+        original, translated = original.strip(), translated.strip()
+        if not self.disk_cache.correct(self.source_lang, self.target_lang, original, translated):
+            return False
+        if translated:
+            with self._lock:
+                for st in self._region_state.values():
+                    for block in st['blocks']:
+                        if block['entry'] is not None and block['entry']['original'] == original:
+                            block['entry']['translation'] = translated
+                    st['results'] = [{**r, 'translation': translated} if r['original'] == original else r
+                                     for r in st['results']]
+        return True
 
     def set_glossary_file(self, filename=None):
         """Uses a dedicated glossary (file at the project root) or goes back to the default glossary.json."""
@@ -2313,15 +2252,12 @@ class OCRTranslator:
             path = os.path.join(os.path.dirname(GLOSSARY_FILE), os.path.basename(filename))
         self.translator.glossary = Glossary(self.translator.source, self.translator.target, path)
 
-    def warm_up(self, shapes=None):
+    def warm_up(self):
         """Warms up OCR and the API connection in parallel; failures here never prevent use."""
         t0 = time.time()
         net = self._pool.submit(self.translator.warm_up)
         try:
-            if shapes and isinstance(self.engine, MangaOCREngine):
-                self.engine.warm_up(shapes)
-            else:
-                self.engine.warm_up()
+            self.engine.warm_up()
         except Exception as e:
             logger.warning(f"OCR warm-up failed ({e}); the first read will be slower.")
         net.result()
@@ -2333,7 +2269,7 @@ class OCRTranslator:
     def _build_context(self, region_key, current_text, speaker, drop_continuation=True):
         """
         Previous lines of the region to give the AI context. By default without the continuation of the current line
-        (the typewriter effect of a game); a document has no such thing and keeps every previous paragraph.
+        (the typewriter effect); a document has no such effect and keeps every previous paragraph.
         """
         if self.context_lines <= 0:
             return None
@@ -2368,15 +2304,55 @@ class OCRTranslator:
         infos = [info for _, info in outcomes]
         engines = {i['engine'] for i in infos}
         # When mixed, shows the worst case (which signals a problem with the AI)
-        engine = next((e for e in ('failed', 'Google', 'MyMemory', 'Groq') if e in engines), 'cache')
+        engine = next((e for e in ('failed', 'Google', 'MyMemory', *AI_ENGINES) if e in engines), 'cache')
         return {
             'engine': engine,
             'ms': max(i['ms'] for i in infos),
-            'fallback': self.translator.groq_client is not None and engine != 'Groq',
+            'fallback': self.translator.groq_client is not None and engine not in AI_ENGINES,
+            'ai': getattr(self.translator, 'ai_name', 'Groq'),
             'limited': any(i['limited'] for i in infos),
             'key': max((i.get('key', 1) for i in infos), default=1),
             'keys': max((i.get('keys', 1) for i in infos), default=1),
         }
+
+    @staticmethod
+    def _match_blocks(boxes, previous):
+        """For each block read now, the one of the previous reading that it is (see `is_same_reading`), or None."""
+        def distance(a, b):
+            return abs(a[0] + a[2] - b[0] - b[2]) + abs(a[1] + a[3] - b[1] - b[3])
+
+        def touch(a, b):
+            return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+
+        free = [(old, box_rect(old['box'])) for old in previous]
+        known = []
+        for item in boxes:
+            rect, is_name = box_rect(item[0]), len(item) > 3 and bool(item[3])
+            same = [pair for pair in free if pair[0]['is_name'] == is_name and (
+                pair[0]['text'] == item[1] or (touch(rect, pair[1]) and is_same_reading(item[1], pair[0]['text'])))]
+            best = min(same, key=lambda pair: distance(rect, pair[1]), default=None)
+            if best is not None:
+                free.remove(best)
+            known.append(best[0] if best is not None else None)
+        return known
+
+    @staticmethod
+    def _move_blocks(st, boxes, known):
+        """The same texts as before, perhaps somewhere else (a scrolled list, a window that moved): updates their boxes."""
+        moved = False
+        for item, old in zip(boxes, known):
+            if max(abs(a - b) for a, b in zip(box_rect(item[0]), box_rect(old['box']))) <= 4:
+                continue  # the detector wavers a few pixels: the cards must not shake
+            old['box'], moved = item[0], True
+            if old['entry'] is not None:
+                old['entry']['box'] = item[0]
+        entries = [b['entry'] for b in st['blocks'] if b['entry'] is not None]
+        if moved and len(entries) == len(st['results']):
+            st['results'] = [{**result, 'box': e['box']} for result, e in zip(st['results'], entries)]
+
+    def screen_text(self, region_key=None):
+        """The text last read in a region."""
+        return self._region_state.get(region_key, {}).get('raw', "")
 
     def _new_generation(self, st, results=None, translating=False):
         """Marks a new reading of the region: translations still running for an older reading are dropped when they arrive."""
@@ -2387,16 +2363,31 @@ class OCRTranslator:
                 st['results'] = results
             return st['gen']
 
+    def read_speaker(self, image):
+        """The name in a region that only shows who is speaking, or '' when it is empty."""
+        # The dialogue reading keeps names in Latin letters, which the Japanese reader drops elsewhere as a subtitle
+        boxes = self.engine.extract_text_boxes(image)
+        names = [item for item in boxes if len(item) > 3 and item[3]]
+        if not names:
+            names = boxes or self.engine.extract_text_boxes(image, mode=MODE_DOCUMENT)
+        if not names:
+            return ''
+        name = clean_character_name(max(names, key=lambda item: item[2])[1].strip()[:60])
+        if not name:
+            return ''
+        self.name_memory.seed(self.translator.glossary.latin_terms())
+        return self.name_memory.canonical(name)
+
     def process_image(self, image_data, offset_x=0, offset_y=0, on_intermediate=None, force_reload=False,
                       should_abort_translation=None, region_key=None, on_translated=None, scene_lock=True,
-                      mode=MODE_DIALOGUE, prefetched_boxes=None):
+                      mode=MODE_DIALOGUE, prefetched_boxes=None, speaker_hint=''):
         """
-        Reads the image and translates what is new. `scene_lock=False` (file batches) disables the reuse of the previous
+        Reads the image and translates what is new. `speaker_hint` is the name read in another region (`read_speaker`). `scene_lock=False` (file batches) disables the reuse of the previous
         results for a similar text: two screenshots with almost the same line must each get their own boxes. Returns the results, [] when there is no text, or None when there is
         nothing final yet: the translation was deferred (text still being typed) or, given `on_translated`, it runs in the
         background and arrives as on_translated(results, info), so the caller can go on reading the screen meanwhile.
         """
-        st = self._region_state.setdefault(region_key, {'raw': "", 'results': [], 'gen': 0, 'translating': False})
+        st = self._region_state.setdefault(region_key, {'raw': "", 'results': [], 'gen': 0, 'translating': False, 'blocks': []})
         self.last_translation_info = None
 
         if isinstance(image_data, str):
@@ -2424,33 +2415,36 @@ class OCRTranslator:
         t_engine = time.time() - start_time
 
         if not boxes:
-            st['raw'] = ""
+            st['raw'], st['blocks'] = "", []
             self._new_generation(st, [])
             return []
 
-        all_texts = " | ".join([item[1] for item in boxes])
+        # Scene Stability Lock (anti-jitter), block by block: one that reads as it did keeps its text and translation.
+        # (Comparing the whole screen at once ignored a line that changed while the rest stayed the same.)
+        known = [None] * len(boxes)
+        same_speaker = st.get('speaker_hint', '') == speaker_hint
+        if scene_lock and not force_reload:
+            known = self._match_blocks(boxes, st['blocks'])
+            boxes = [(item[0], old['text'], *item[2:]) if old else item for item, old in zip(boxes, known)]
+            if same_speaker and st['raw'] and st['results'] and all(known) and len(boxes) == len(st['blocks']):
+                with self._lock:
+                    self._move_blocks(st, boxes, known)
+                    # Same text whose translation is still on its way: it arrives through on_translated
+                    return None if st['translating'] else st['results']
 
-        # Scene Stability Lock (Fuzzy Match / Anti-Jitter)
-        # If the current text is similar to the previous frame (>= 65%), the player is still in the same scene!
-        if scene_lock and not force_reload and st['raw'] and st['results']:
-            similarity = compute_text_similarity(all_texts, st['raw'])
-            if similarity >= 0.65:
-                is_significant_expansion = len(all_texts) > (len(st['raw']) + 3)
-                if not is_significant_expansion:
-                    with self._lock:
-                        # Same text whose translation is still on its way: it arrives through on_translated
-                        return None if st['translating'] else st['results']
-
-        st['raw'] = all_texts
+        st['raw'] = " | ".join([item[1] for item in boxes])
+        st['speaker_hint'] = speaker_hint
+        st['blocks'] = blocks = [{'text': item[1], 'box': item[0], 'is_name': len(item) > 3 and bool(item[3]), 'entry': None}
+                                 for item in boxes]
         self._new_generation(st)
 
         # 1. Filters valid items
         valid_items = []
-        for item in boxes:
+        for item, block, old in zip(boxes, blocks, known):
             box, txt, score = item[0], item[1], item[2]
             is_name = item[3] if len(item) > 3 else False
 
-            cleaned_txt = txt.strip()
+            cleaned_txt = self.text_rules.apply(txt.strip())
             if is_name:
                 if len(cleaned_txt) < 2 and not is_single_word_char(cleaned_txt, self.source_lang):
                     continue
@@ -2461,7 +2455,7 @@ class OCRTranslator:
                 if not is_meaningful_text(cleaned_txt, source_lang=self.source_lang):
                     continue
             layout = item[4] if len(item) > 4 else None
-            valid_items.append((box, cleaned_txt, score, is_name, layout))
+            valid_items.append((box, cleaned_txt, score, is_name, layout, block, old['entry'] if old else None))
 
         if not valid_items:
             self._new_generation(st, [])  # the previous line is gone: the scene lock must not bring it back
@@ -2469,27 +2463,47 @@ class OCRTranslator:
 
         t_translate_start = time.time()
 
-        dialogue_text = " ".join(txt for _, txt, _, is_name, _ in valid_items if not is_name)
-        speaker = next((txt for _, txt, _, is_name, _ in valid_items if is_name), "")
+        dialogue_text = " ".join(txt for _, txt, _, is_name, *_ in valid_items if not is_name)
+        speaker = speaker_hint or next((txt for _, txt, _, is_name, *_ in valid_items if is_name), "")
         # A document has no speakers, but the end of the previous page is context for the next one
         with self._lock:
             context = self._build_context(region_key, dialogue_text, speaker, drop_continuation=(mode == MODE_DIALOGUE))
+        if speaker_hint and context is None:
+            context = {'history': [], 'speaker': speaker_hint}
         context_tag = self._context_tag(context)
+        # The same line said by someone else can need another translation (he / she). Only with a region for the name, so
+        # the translations already saved keep their keys
+        speaker_tag = ""
+        if speaker_hint:
+            speaker_tag = "~" + hashlib.blake2b(speaker_hint.encode("utf-8"), digest_size=4).hexdigest()
 
         # 2. Resolves what is already cached (memory and disk); force_reload ignores both to retranslate
         lang_pair = (self.source_lang, self.target_lang)
         entries = []
-        for box, cleaned_txt, score, is_name, layout in valid_items:
+        for box, cleaned_txt, score, is_name, layout, block, old_entry in valid_items:
             # The set of glossary terms goes into the key: editing the glossary invalidates the cache
             terms = self.translator.glossary.matches(cleaned_txt, name=is_name)
             fingerprint = Glossary.fingerprint(terms)
             kind = ('N' if is_name else 'D') + (f"+{fingerprint}" if fingerprint else "")
             if not is_name and len(cleaned_txt) < self.SHORT_LINE_CHARS:
                 kind += context_tag
+            if not is_name:
+                kind += speaker_tag
             cache_key = f"{kind}:{cleaned_txt}"
-            translation = self.translation_cache.get(cache_key)
+            # What the user corrected comes before everything, even when a new translation is asked for
+            correction = self.disk_cache.correction(*lang_pair, cleaned_txt)
+            translation = correction
+            if same_speaker and old_entry is not None and old_entry['original'] == cleaned_txt and old_entry['terms'] == terms:
+                # Still on the screen: the lines around it changed, not its translation (nor the request on its way)
+                kind, cache_key = old_entry['kind'], old_entry['cache_key']
+                if translation is None and old_entry['translation'] and not is_placeholder(old_entry['translation']):
+                    translation = old_entry['translation']
+            if translation is None:
+                translation = self.translation_cache.get(cache_key)
             if translation is None and not force_reload:
                 translation = self.disk_cache.get(*lang_pair, kind, cleaned_txt)
+                if translation is None and self.reuse_similar_lines:
+                    translation = self.disk_cache.get_similar(*lang_pair, kind, cleaned_txt)
                 if translation is not None:
                     self.translation_cache[cache_key] = translation
             entries.append({
@@ -2504,6 +2518,7 @@ class OCRTranslator:
             })
             if layout:
                 entries[-1]['layout'] = layout
+            block['entry'] = entries[-1]
 
         pending = [e for e in entries if e['translation'] is None]
 
@@ -2572,18 +2587,25 @@ class OCRTranslator:
                                 sep=" " if joins_with_space(self.source_lang) else "")
         return self.process_image(None, region_key=region_key, scene_lock=False, mode=MODE_DOCUMENT, prefetched_boxes=boxes)
 
-    def translate_paragraphs(self, texts, region_key=None):
+    def translate_paragraphs(self, texts, region_key=None, spoken=False, wait=None):
         """
         Translates whole paragraphs of a document, with no OCR and no regrouping. Returns a list aligned with `texts`:
         the translation, or None for one with nothing to translate (a number, text that is not in the source language).
+        `spoken`: they are the lines of a recording, whose translations must not run into each other.
+        `wait(seconds)`: waits for the limit of the AI to reset, or returns False to use the backup translators at once.
         """
         out = [None] * len(texts)
         boxes = [([[i, 0], [i + 1, 0], [i + 1, 1], [i, 1]], text, 1.0, False) for i, text in enumerate(texts)
                  if any(c.isalpha() for c in text)]
         if not boxes:
             return out
-        for result in self.process_image(None, region_key=region_key, scene_lock=False, mode=MODE_DOCUMENT,
-                                         prefetched_boxes=boxes) or []:
+        self.translator.spoken_lines, self.translator.wait_for_limit = spoken, wait
+        try:
+            results = self.process_image(None, region_key=region_key, scene_lock=False, mode=MODE_DOCUMENT,
+                                         prefetched_boxes=boxes) or []
+        finally:
+            self.translator.spoken_lines, self.translator.wait_for_limit = False, None
+        for result in results:
             out[result['box'][0][0]] = result['translation']
         return out
 
@@ -2593,8 +2615,24 @@ class OCRTranslator:
         text); whatever that does not give back, and everything else, goes in simultaneous requests: the name and the line.
         """
         def translate(e):
-            return self.translator.translate_with_info(e['original'], e['is_name'],
-                                                       None if e['is_name'] else context, e['terms'])
+            # A line still being translated for the previous reading of the screen is waited for, not asked again
+            with self._lock:
+                running = self._in_flight.get(e['cache_key'])
+                if running is None:
+                    mine = self._in_flight[e['cache_key']] = Future()
+            if running is not None:
+                return running.result()
+            try:
+                outcome = self.translator.translate_with_info(e['original'], e['is_name'],
+                                                              None if e['is_name'] else context, e['terms'])
+                mine.set_result(outcome)
+                return outcome
+            except BaseException as error:
+                mine.set_exception(error)
+                raise
+            finally:
+                with self._lock:
+                    self._in_flight.pop(e['cache_key'], None)
         outcomes = [None] * len(pending)
         if document and len(pending) > 1 and getattr(self.translator, 'groq_client', None) is not None:
             terms = {}
@@ -2613,13 +2651,17 @@ class OCRTranslator:
         return outcomes
 
     def _store_translations(self, pending, outcomes):
-        """Fills the entries with their translations, caches the good ones and returns the cycle's summary."""
+        """
+        Fills the entries with their translations, caches the good ones and returns the cycle's summary. One that failed
+        the check is only kept for this session, so it is not asked for at every reading and gets another chance later.
+        """
         lang_pair = (self.source_lang, self.target_lang)
-        for e, (translation, _) in zip(pending, outcomes):
+        for e, (translation, info) in zip(pending, outcomes):
             e['translation'] = translation
             if translation and not is_placeholder(translation):
                 self.translation_cache[e['cache_key']] = translation
-                self.disk_cache.put(*lang_pair, e['kind'], e['original'], translation)
+                if not info.get('problems'):
+                    self.disk_cache.put(*lang_pair, e['kind'], e['original'], translation)
         return self._summarize_translation(outcomes)
 
     @staticmethod
@@ -2635,6 +2677,23 @@ class OCRTranslator:
         for e in [e for e in entries if not e['is_name']][-self.context_lines:]:
             if e['original'] and e['translation'] and not is_placeholder(e['translation']):
                 lines.append(("", e['original'], e['translation']))
+
+    def reset_batch_context(self, region_key):
+        """Before a batch is retried: its pages are gone through again from the first one."""
+        with self._lock:
+            self._context.pop(region_key, None)
+
+    def remember_batch_page(self, region_key, results, mode):
+        """The context a page already translated leaves to the next one, without translating it again."""
+        if not results:
+            return
+        entries = [{'is_name': False, **r} for r in results]
+        with self._lock:
+            if mode != MODE_DIALOGUE:
+                self._remember_document(region_key, entries)
+            else:
+                speaker = next((e['original'] for e in entries if e['is_name']), '')
+                self._remember_entries(region_key, speaker, entries)
 
     def _remember_entries(self, region_key, speaker, entries):
         self._remember_line(

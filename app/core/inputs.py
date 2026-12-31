@@ -1,7 +1,8 @@
 """
 Input files of a batch translation. Every file becomes a sequence of `Page` objects, so the rest of the pipeline only
 knows about pages: still images (one page), TIFF (one page per frame), GIF (first frame), PDF (rendered page by page)
-and CBZ (the images of a comic archive). Word, text and Markdown files have no pages: core/documents.py reads them.
+and CBZ (the images of a comic archive). Word, text and Markdown files have no pages: core/documents.py reads them. Audio
+files have none either: core/audio_job.py turns them into subtitles.
 """
 import os
 import re
@@ -21,7 +22,9 @@ FRAME_EXTENSIONS = (".tif", ".tiff", ".gif")
 PDF_EXTENSIONS = (".pdf",)
 CBZ_EXTENSIONS = (".cbz",)
 TEXT_DOCUMENT_EXTENSIONS = (".docx", ".txt", ".md")
-SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS + FRAME_EXTENSIONS + PDF_EXTENSIONS + CBZ_EXTENSIONS + TEXT_DOCUMENT_EXTENSIONS
+AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".wma")
+SUPPORTED_EXTENSIONS = (IMAGE_EXTENSIONS + FRAME_EXTENSIONS + PDF_EXTENSIONS + CBZ_EXTENSIONS + TEXT_DOCUMENT_EXTENSIONS
+                        + AUDIO_EXTENSIONS)
 
 DEFAULT_PDF_DPI = 150
 PDF_MAX_SIDE = 2500  # longest side of a rendered page in pixels: bounds the OCR time of large formats
@@ -47,6 +50,10 @@ def is_archive(path):
 
 def is_text_document(path):
     return _ext(path) in TEXT_DOCUMENT_EXTENSIONS
+
+
+def is_audio(path):
+    return _ext(path) in AUDIO_EXTENSIONS
 
 
 def natural_key(path):
@@ -153,6 +160,9 @@ def count_pages(path, pages=None):
     if is_text_document(path):
         from core import documents
         return documents.unit_count(path)
+    if is_audio(path):
+        from core import audio_job
+        return audio_job.unit_count(path)
     if is_pdf(path):
         pdf = _open_pdf(path)
         try:

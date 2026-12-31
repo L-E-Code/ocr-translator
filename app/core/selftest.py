@@ -3,7 +3,9 @@ Check of the packaged program: loads the OCR engines and reads a test image, the
 program. Run it with `"OCR Translator.exe" --selftest` (or `python app/main.py --selftest`); the exit code is 0 when
 everything works. It exists because a frozen build can miss a data file or a DLL that only a real read would need.
 """
+import os
 import traceback
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -20,10 +22,9 @@ def _test_image(text):
 def _imports():
     import PyQt6.QtWidgets  # noqa: F401
     import keyring  # noqa: F401
-    import manga_ocr  # noqa: F401
     import fugashi  # noqa: F401
     import jamdict  # noqa: F401
-    return "PyQt6, keyring, manga_ocr, fugashi, jamdict"
+    return "PyQt6, keyring, fugashi, jamdict"
 
 
 def _rapidocr(lang):
@@ -46,24 +47,40 @@ def _japanese():
     return f"read {text!r}"
 
 
+def _bundled_ocr():
+    """Without the network (OCR_SELFTEST_OFFLINE=1): the models that come inside the rapidocr package."""
+    import rapidocr
+
+    models = Path(rapidocr.__file__).resolve().parent / "models"
+    detector = models / "PP-OCRv6_det_small.onnx"
+    recognizer = models / "PP-OCRv6_rec_small.onnx"
+    for path in (detector, recognizer):
+        if not path.is_file():
+            raise FileNotFoundError(f"Bundled RapidOCR model missing: {path.name}")
+    reader = rapidocr.RapidOCR(params={"Global.use_cls": False, "Det.model_path": str(detector),
+                                       "Rec.model_path": str(recognizer)})
+    latin = reader(_test_image("HELLO 2024"))
+    latin_text = " ".join(latin.txts or ())
+    assert "2024" in latin_text.replace(" ", ""), f"unexpected reading: {latin_text!r}"
+    japanese = reader(cv2.cvtColor(_japanese_image(), cv2.COLOR_RGB2BGR))
+    japanese_text = " ".join(japanese.txts or ())
+    assert "テスト" in japanese_text, f"unexpected reading: {japanese_text!r}"
+    return f"read {latin_text!r} and {japanese_text!r} from bundled models"
+
+
 def _japanese_image():
     """ "テストです" drawn with a Japanese font of Windows."""
-    import os
     from PIL import Image, ImageDraw, ImageFont
     fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
-    name = next(n for n in ("YuGothB.ttc", "meiryo.ttc", "msgothic.ttc") if os.path.exists(os.path.join(fonts, n)))
+    font = os.environ.get("OCR_SELFTEST_JAPANESE_FONT")
+    if not font:
+        candidates = [os.path.join(fonts, name) for name in ("YuGothB.ttc", "meiryo.ttc", "msgothic.ttc")]
+        font = next((path for path in candidates if os.path.isfile(path)), None)
+    if not font:
+        raise RuntimeError("No Japanese font found; set OCR_SELFTEST_JAPANESE_FONT to a Japanese font file.")
     canvas = Image.new("RGB", (560, 120), "white")
-    ImageDraw.Draw(canvas).text((30, 28), "テストです", font=ImageFont.truetype(os.path.join(fonts, name), 56), fill="black")
+    ImageDraw.Draw(canvas).text((30, 28), "テストです", font=ImageFont.truetype(font, 56), fill="black")
     return np.array(canvas)
-
-
-def _easyocr():
-    from core.ocr import EasyOCREngine
-    engine = EasyOCREngine(lang="en", device="cpu")
-    engine.warm_up()
-    text = " ".join(t for _, t, _ in engine._read_raw(cv2.cvtColor(_test_image("HELLO 2024"), cv2.COLOR_BGR2GRAY)))
-    assert "2024" in text.replace(" ", ""), f"unexpected reading: {text!r}"
-    return f"read {text!r}"
 
 
 def _pdf():
@@ -76,24 +93,50 @@ def _pdf():
         writer.add(page, page.image)
         writer.close(True)
         path = writer.written[0]
-        pdf_rewrite.new_writer(pdf_rewrite.prepare(path), [0])  # pypdf, which writes the translated documents
-        pages = list(inputs.iter_pages(path, pdf_dpi=72))
+        rewritten = os.path.join(folder, "rewritten.pdf")
+        pdf_rewrite.save(pdf_rewrite.new_writer(pdf_rewrite.prepare(path), [0]), rewritten, None, {})
+        pages = list(inputs.iter_pages(rewritten, pdf_dpi=72))
         assert len(pages) == 1 and pages[0].image.shape[1] >= 400, "the PDF did not come back as one page"
         return f"wrote and read a {pages[0].image.shape[1]}x{pages[0].image.shape[0]} px page"
+
+
+def _audio():
+    """
+    Draws a subtitle on a video, which runs the ffmpeg of the build, and starts the process of Whisper. Its model is only
+    loaded (and downloaded, if needed) with OCR_SELFTEST_WHISPER=1.
+    """
+    import os
+    import tempfile
+    import wave
+    from core import speech, subtitles
+    whisper = speech.LocalWhisper()
+    try:
+        cards = [card[1] for card in whisper._ask("devices")]
+        if os.environ.get("OCR_SELFTEST_WHISPER") == "1":
+            whisper.prepare()
+    finally:
+        whisper.release()
+    with tempfile.TemporaryDirectory() as folder:
+        source, target = os.path.join(folder, "a.wav"), os.path.join(folder, "a.mp4")
+        with wave.open(source, "wb") as f:
+            f.setnchannels(1), f.setsampwidth(2), f.setframerate(16000)
+            f.writeframes(bytes(32000))
+        subtitles.write_video(source, [subtitles.Cue(0.0, 1.0, ["test"])], "en", 1.0, target)
+        return f"wrote a video of {os.path.getsize(target)} bytes; Whisper can use {', '.join(cards) or 'the processor'}"
 
 
 def run():
     """Runs every check, writes selftest.txt and returns the exit code."""
     lines, ok = [], True
-    checks = (
-        ("imports", _imports),
+    ocr_checks = (
         ("RapidOCR (Chinese, zh-cn and zh-tw)", lambda: _rapidocr("zh-cn")),
         ("RapidOCR (Korean)", lambda: _rapidocr("ko")),
         ("RapidOCR (Latin: en, pt and es)", lambda: _rapidocr("en")),
         ("RapidOCR (Japanese)", _japanese),
-        ("EasyOCR (detector of the MangaOCR reader)", _easyocr),
-        ("PDF (pypdfium2)", _pdf),
     )
+    if os.environ.get("OCR_SELFTEST_OFFLINE") == "1":
+        ocr_checks = (("RapidOCR (bundled models)", _bundled_ocr),)
+    checks = (("imports", _imports), *ocr_checks, ("PDF (pypdfium2)", _pdf), ("Audio (ffmpeg and Whisper)", _audio))
     for name, check in checks:
         try:
             lines.append(f"OK    {name}: {check()}")

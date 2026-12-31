@@ -80,14 +80,29 @@ class PanelsMixin:
         self.btn_glossary_edit.clicked.connect(self.on_edit_glossary)
         gloss_row.addWidget(self.btn_glossary_edit)
         self.btn_glossary_new = QPushButton(tr("New…"))
-        self.btn_glossary_new.setToolTip(tr("Creates a glossary file for this game"))
+        self.btn_glossary_new.setToolTip(tr("Creates a glossary file for this profile"))
         self.btn_glossary_new.clicked.connect(self.on_new_glossary)
         gloss_row.addWidget(self.btn_glossary_new)
         card.body.addLayout(gloss_row)
 
+        text_row = QHBoxLayout()
+        text_row.setSpacing(8)
+        self.lbl_rules = QLabel("")
+        self.lbl_rules.setObjectName("muted")
+        text_row.addWidget(self.lbl_rules, 1)
+        self.btn_rules = QPushButton(tr("Cleaning rules…"))
+        self.btn_rules.setToolTip(tr("Fixes the captured text before it is translated (regular expressions). Stored in the profile."))
+        self.btn_rules.clicked.connect(self.on_edit_rules)
+        text_row.addWidget(self.btn_rules)
+        self.btn_translations = QPushButton(tr("Saved translations…"))
+        self.btn_translations.setToolTip(tr("Search the translations already made and correct them"))
+        self.btn_translations.clicked.connect(self.on_edit_translations)
+        text_row.addWidget(self.btn_translations)
+        card.body.addLayout(text_row)
+
         self.chk_auto_profile = QCheckBox(tr("Switch profile automatically"))
         self.chk_auto_profile.setToolTip(
-            tr("Applies to profiles with the \"Game window\" filled in: when the game is brought to the front, "
+            tr("Applies to profiles with the \"Target window\" filled in: when that window comes to the foreground, "
             "its profile is loaded.")
         )
         card.body.addWidget(self.chk_auto_profile)
@@ -111,7 +126,7 @@ class PanelsMixin:
             self.hotkey_edits[action] = edit
             row.addWidget(edit, 1)
             card.body.addLayout(row)
-        hint = QLabel(tr("They work in any window, including with the game in the foreground, while the translation is running. "
+        hint = QLabel(tr("They work even when another window has focus, while the translation is running. "
                       "Use Ctrl, Alt or Shift together with the key; clear a field to disable a hotkey."))
         hint.setObjectName("hint")
         hint.setWordWrap(True)
@@ -120,6 +135,20 @@ class PanelsMixin:
 
     def _build_capture_card(self):
         card = Card(tr("1 · Capture"))
+
+        self.seg_input = SegmentedControl()
+        self.radio_screen = self.seg_input.add(tr("Read the screen"), 1, tr("Recognizes the text in an area of the screen"))
+        self.radio_clipboard = self.seg_input.add(tr("Copied text"), 2, tr("Translates what another program copies, with no screen reading"))
+        self.input_group = self.seg_input.group
+        self.input_group.idClicked.connect(self.update_input_source)
+        card.body.addWidget(self.seg_input)
+        self.lbl_clipboard = QLabel(tr(
+            "Every text copied in the source language is translated and shown in the side panel; use it with a text hooker "
+            "such as Textractor. The text is sent to the translation service, so pause it before copying something private. "
+            "The area below is not used."))
+        self.lbl_clipboard.setObjectName("hint")
+        self.lbl_clipboard.setWordWrap(True)
+        card.body.addWidget(self.lbl_clipboard)
 
         mon_row = QHBoxLayout()
         mon_row.setSpacing(10)
@@ -181,7 +210,12 @@ class PanelsMixin:
         self.btn_add_region.clicked.connect(self.on_add_region)
         self.btn_remove_region = QPushButton(tr("Remove"))
         self.btn_remove_region.clicked.connect(self.on_remove_region)
+        self.btn_region_role = QPushButton(tr("Role…"))
+        self.btn_region_role.setToolTip(tr("What the selected region shows: dialogue, the name of who is speaking, or "
+                                           "something apart, such as a menu"))
+        self.btn_region_role.clicked.connect(self.on_region_role)
         reg_buttons.addWidget(self.btn_add_region)
+        reg_buttons.addWidget(self.btn_region_role)
         reg_buttons.addWidget(self.btn_remove_region)
         reg_buttons.addStretch()
         rv.addLayout(reg_buttons)
@@ -191,10 +225,10 @@ class PanelsMixin:
         rv.addWidget(lbl_multi)
         card.body.addWidget(self.regions_box)
 
-        # Game window (follow movement and automatic profile)
+        # Target window (tracking and automatic profile selection)
         win_row = QHBoxLayout()
         win_row.setSpacing(8)
-        lbl_win = QLabel(tr("Game window"))
+        lbl_win = QLabel(tr("Target window"))
         lbl_win.setObjectName("muted")
         win_row.addWidget(lbl_win)
         self.edit_window = QLineEdit()
@@ -206,7 +240,7 @@ class PanelsMixin:
         card.body.addLayout(win_row)
 
         self.chk_track = QCheckBox(tr("Follow the window"))
-        self.chk_track.setToolTip(tr("The area follows the game if it is moved or resized. Applies to the custom area. "
+        self.chk_track.setToolTip(tr("The area follows the target window when it moves or resizes. Applies to the custom area. "
                                      "The window must be visible with no other window on top of it."))
         card.body.addWidget(self.chk_track)
         return card
@@ -232,36 +266,13 @@ class PanelsMixin:
         lang_row.addWidget(self.combo_target, 1)
         card.body.addLayout(lang_row)
 
-        dev_row = QHBoxLayout()
-        dev_row.setSpacing(10)
-        lbl_dev = QLabel(tr("Processing"))
-        lbl_dev.setObjectName("muted")
-        lbl_dev.setFixedWidth(130)
-        dev_row.addWidget(lbl_dev)
-        self.combo_device = QComboBox()
-        self.combo_device.addItem(tr("CPU (recommended)"), "cpu")
-        self.combo_device.addItem("GPU", "gpu")
-        self.combo_device.addItem(tr("Automatic (uses the GPU if there is one)"), "auto")
-        self.combo_device.currentIndexChanged.connect(self.update_device_hint)
-        self.combo_device.activated.connect(self.on_device_chosen)  # user choices only
-        self._last_device_index = 0
-        dev_row.addWidget(self.combo_device, 1)
-        card.body.addLayout(dev_row)
-
-        self.lbl_device_hint = QLabel("")
-        self.lbl_device_hint.setObjectName("hint")
-        self.lbl_device_hint.setWordWrap(True)
-        card.body.addWidget(self.lbl_device_hint)
-        # The hint depends on the source language too (some languages are always read on the CPU)
-        self.combo_source.currentIndexChanged.connect(self.update_device_hint)
-
         lbl_mode = QLabel(tr("How to show the translation"))
         lbl_mode.setObjectName("muted")
         card.body.addWidget(lbl_mode)
 
         self.seg_mode = SegmentedControl()
         self.radio_sidebar = self.seg_mode.add(tr("Side panel"), 1, tr("Window with the current line and history"))
-        self.radio_overlay = self.seg_mode.add(tr("On screen"), 2, tr("Translation drawn on top of the game or video"))
+        self.radio_overlay = self.seg_mode.add(tr("On screen"), 2, tr("Translation drawn over the captured content"))
         self.mode_group = self.seg_mode.group
         self.mode_group.idClicked.connect(self.update_overlay_options_visibility)
         card.body.addWidget(self.seg_mode)
@@ -363,9 +374,9 @@ class PanelsMixin:
         # Groq API key (kept in the Windows Credential Manager, never shown)
         key_row = QHBoxLayout()
         key_row.setSpacing(8)
-        lbl_key = QLabel(tr("AI key (Groq)"))
-        lbl_key.setObjectName("muted")
-        key_row.addWidget(lbl_key)
+        self.lbl_key = QLabel(tr("AI key (Groq)"))
+        self.lbl_key.setObjectName("muted")
+        key_row.addWidget(self.lbl_key)
         self.lbl_key_status = QLabel("")
         self.lbl_key_status.setObjectName("hint")
         self.lbl_key_status.setWordWrap(True)
@@ -459,6 +470,33 @@ class PanelsMixin:
         self.chk_updates.setToolTip(tr("Only reads the latest version number from GitHub. Nothing is downloaded or installed."))
         card.body.addWidget(self.chk_updates)
 
+        ai = Card(tr("AI translation"))
+        ai_row = QHBoxLayout()
+        ai_row.setSpacing(10)
+        lbl_ai = QLabel(tr("Translate with"))
+        lbl_ai.setObjectName("muted")
+        ai_row.addWidget(lbl_ai)
+        self.combo_ai = QComboBox()
+        self.combo_ai.addItem("Groq", "groq")
+        self.combo_ai.addItem(tr("Another AI server (LM Studio, Ollama, OpenAI…)"), "server")
+        self.combo_ai.activated.connect(self.on_ai_provider_chosen)
+        ai_row.addWidget(self.combo_ai, 1)
+        self.btn_ai_server = QPushButton(tr("Configure…"))
+        self.btn_ai_server.clicked.connect(self.on_configure_ai_server)
+        ai_row.addWidget(self.btn_ai_server)
+        ai.body.addLayout(ai_row)
+        self.lbl_ai_server = QLabel("")
+        self.lbl_ai_server.setObjectName("hint")
+        self.lbl_ai_server.setWordWrap(True)
+        ai.body.addWidget(self.lbl_ai_server)
+        self.chk_check = QCheckBox(tr("Check each translation"))
+        self.chk_check.setToolTip(tr("When a number, a variable, a bracket or a glossary term was lost, the AI is asked once more. "
+                                     "A translation that is still wrong is shown but not saved."))
+        ai.body.addWidget(self.chk_check)
+        self.chk_reuse = QCheckBox(tr("Reuse the translation of a line that only differs in punctuation or spacing"))
+        self.chk_reuse.setToolTip(tr("Saves requests when the reading of the same line varies. The words and numbers must be identical."))
+        ai.body.addWidget(self.chk_reuse)
+
         about = Card(tr("About"))
         version = QLabel(f"OCR Translator {__version__}")
         version.setObjectName("muted")
@@ -477,4 +515,4 @@ class PanelsMixin:
         buttons.addWidget(self.btn_restore)
         buttons.addStretch()
         about.body.addLayout(buttons)
-        return [card, self._build_hotkeys_card(), about]
+        return [card, ai, self._build_hotkeys_card(), about]
